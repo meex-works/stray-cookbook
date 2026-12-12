@@ -45,4 +45,4 @@ jobs:
       - name: publish (a tag) or dry run (by hand)
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then npm publish --provenance --access public
-          else npm publish --dry-run; fi
+          else npm pack --dry-run; fi   # publish --dry-run refuses a version already on npm; pack checks the same contents
