@@ -1,0 +1,48 @@
+# Publishes stray-mcp (mcp/) to npm with npm's trusted publishing: no npm token is stored anywhere. npm checks that the
+# run comes from this repo and this file, and attaches a provenance statement, so anyone can verify which commit and
+# which workflow built the package (`npm audit signatures`, or the "Provenance" box on npmjs.com/package/stray-mcp).
+#
+# Release: bump mcp/package.json's version, commit, then push a tag `mcp-v<version>` (e.g. mcp-v1.2.0).
+# Run it by hand (Actions → publish → Run workflow) for a dry run: everything except the publish itself.
+name: publish
+
+on:
+  push:
+    tags: ["mcp-v*"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  id-token: write   # the OIDC token npm's trusted publishing checks
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  npm:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mcp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: npm 11.5.1 or later (trusted publishing needs it)
+        run: npm install -g npm@^11.5.1 && npm --version
+      - name: install exactly what the shrinkwrap says
+        run: npm ci
+      - name: the offline test suite
+        run: npm test
+      - name: the tag matches the version
+        if: github.event_name == 'push'
+        run: |
+          want="$(node -p 'require("./package.json").version')"
+          test "${GITHUB_REF_NAME}" = "mcp-v${want}" || { echo "tag ${GITHUB_REF_NAME} is not mcp-v${want}"; exit 1; }
+      - name: publish (a tag) or dry run (by hand)
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then npm publish --provenance --access public
+          else npm publish --dry-run; fi
