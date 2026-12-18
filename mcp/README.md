@@ -155,9 +155,9 @@ book sit at the 8th percentile of the week; $400k of short liquidations sit with
 | Tool | Returns | API calls |
 |---|---|---|
 | `stray_outcomes` | The outcome markets open now: id, name, venue, sides, quote token, expiry, template fields, the market's price (mid) and spread, soonest expiry first; filter by venue or words | 1 |
-| `stray_outcome` | One outcome by id: its spec, whether it is open or settled and the settlement; with `book`, its recorded book over a window (each side's mid, spread, USDC within 1, 2 and 5 cents) | 1, or 2 with `book` |
-| `stray_settlements` | Stray's copy of every settlement back to the first outcome, by id: venue, name, `settleFraction`, when it was archived; pages with `after` | 1 |
-| `stray_outcome_venues` | Each venue's activity by UTC day: face, cash and yes-side volume, prints, outcomes traded and settled, with the definitions | 1 |
+| `stray_outcome` | One outcome by id: its spec, whether it is active or settled and the settlement; with `book`, its recorded book over a window (each side's mid, spread, the amount within 1, 2 and 5 cents); a settled outcome's window ends at its expiry | 1, or 2 with `book` |
+| `stray_settlements` | Stray's copy of every settlement back to the first outcome, by id: venue, name, `settleFraction`, when it was archived; pages with `after` (outcomes don't settle in id order, so a lower id can join after you've paged past it) | 1 |
+| `stray_outcome_venues` | Each venue's activity by closed UTC day: outcomes listed, traded and settled, prints, and face, cash and yes-side volume, with the definitions and each venue's totals | 1 |
 
 Markets go by their Hyperliquid names (`BTC`, `kPEPE`, `2Z`, `xyz:NVDA`), in any case; the API answers with the exact
 name, or says it doesn't know one and points to `stray_markets`. Series tools take `end` (ISO 8601 UTC) to read a past

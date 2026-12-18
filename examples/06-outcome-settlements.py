@@ -1,10 +1,10 @@
 """Outcome settlements: what settled on one venue on one day.
 
 Hyperliquid's outcome markets (HIP-4) are two-sided contracts that settle to a fraction between 0 and 1: each
-contract of the first side pays that fraction of the quote token (USDC), and each contract of the second side pays
-the rest. Stray keeps a permanent copy of every settlement back to the first outcome, in order of outcome id (an
-independent copy: Hyperliquid's API holds them too). This reads one venue's settlements, 500 to a call, and prints
-the ones Stray archived on one UTC day. Market data only.
+contract of the first side pays that fraction of the quote token (a dollar stablecoin such as USDC), and each
+contract of the second side pays the rest. Stray keeps a durable copy of every settlement back to the first
+outcome, in order of outcome id (an independent copy: Hyperliquid's API holds them too). This reads one venue's
+settlements, 500 to a call, and prints the ones Stray archived on one UTC day. Market data only.
 
     python3 examples/06-outcome-settlements.py                           # the venues with outcome markets open now
     python3 examples/06-outcome-settlements.py VENUE                     # yesterday (UTC) on that venue
@@ -12,10 +12,11 @@ the ones Stray archived on one UTC day. Market data only.
     python3 examples/06-outcome-settlements.py VENUE 2026-12-15 --all    # every row, not the first 20
 
 It reads the venue's whole archive, one call per 500 settlements and one call a second (inside Builder's 60 a
-minute), so a busy venue takes a minute or two. To read less, add --after ID: only outcomes with higher ids (ids
-grow as outcomes are created). The day is the day Stray archived each settlement: the live collector archives one
-shortly after it settles; rows from the backfill (outcome 0 onward, read from 11 December 2026) carry the day the
-backfill read them, not the day they settled.
+minute), so a busy venue takes a minute or two. To read less, add --after ID: only outcomes with higher ids.
+Outcomes don't settle in id order, though, so one with a lower id that settled that day is left out. The day is
+the day Stray archived each settlement: the live collector archives one shortly after it settles; rows from the
+backfill (outcome 0 onward, read from 11 December 2026) carry the day the backfill read them, not the day they
+settled.
 """
 import sys
 import time
@@ -57,7 +58,7 @@ try:
             params["after"] = cursor
         page = get("settlements", **params)
         pages, seen = pages + 1, seen + len(page["settlements"])
-        found += [s for s in page["settlements"] if start <= s["archived"] < end]
+        found += [s for s in page["settlements"] if start <= (s.get("archived") or 0) < end]
         cursor = page.get("next")
         last = page["settlements"][-1]["outcome"] if page["settlements"] else "-"
         print(f"\r  read {pages} page{'s' if pages > 1 else ''} of {venue}'s archive, up to outcome {last}", end="", flush=True)
@@ -70,6 +71,8 @@ except StrayError as e:
 
 
 def paid(fraction):
+    if fraction is None:
+        return "no fraction in the archive"
     f = float(fraction)
     if f == 1:
         return "the first side paid 1 (the second side 0)"
@@ -95,7 +98,7 @@ if rows:
     for s in rows:
         what = " ".join(f"{k}:{v}" for k, v in (s.get("fields") or {}).items()) or s.get("name", "")
         at = time.strftime("%H:%M UTC", time.gmtime(s["archived"] / 1000))
-        print(f"  {s['outcome']:>8}  {at:>9}  {float(s['settleFraction']):>10g}  {what}")
+        print(f"  {s['outcome']:>8}  {at:>9}  {'-' if s.get('settleFraction') is None else format(float(s['settleFraction']), 'g'):>10}  {what}")
     if len(found) > len(rows):
         print(f"  ... and {len(found) - len(rows)} more (add --all to list them)")
 

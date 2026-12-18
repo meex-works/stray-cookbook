@@ -32,35 +32,52 @@ const snapRows = () => REG.map((coin, i) => ({
 const SORTS = { oi_usd: (m) => m.oi_usd, vol24: (m) => m.vol24, funding: (m) => m.funding, premium: (m) => m.premium, spread_bps: (m) => m.spread_bps,
   depth_1pct: (m) => (m.usd_within?.["1%"] ? m.usd_within["1%"].bids + m.usd_within["1%"].asks : null), draw: (m) => m.draw?.draw ?? null, name: (m) => m.coin };
 
-// Outcome markets (HIP-4). Ids 0-1099 are settled (the archive); 1101-1106 are open. Prices are between 0 and 1.
+// Outcome markets (HIP-4), in the shapes stray.fi/docs#outcomes gives. Ids 0-1099 are settled (the archive); 1101-1106
+// are active. Prices are between 0 and 1; expiry and recording_since are ISO times, archived and book_t Unix ms.
 const VENUES = ["out", "fox", "skew"];
+const isoS = (t) => new Date(t).toISOString().replace(".000Z", "Z");
 const OPEN = [
-  { outcome: 1101, name: "template:binaryPrice", venue: "out", fields: { perp: "BTC", threshold: "100000", time: "20261220-0800" }, expiry: NOW + 6 * HOUR, mid: 0.62 },
-  { outcome: 1102, name: "template:binaryPrice", venue: "out", fields: { perp: "xyz:GOLD", threshold: "3682.9", time: "20261219-2200" }, expiry: NOW + 2 * HOUR, mid: 0.31 },
-  { outcome: 1103, name: "template:binaryPrice", venue: "fox", fields: { perp: "ETH", threshold: "4000", time: "20261221-0000" }, expiry: NOW + 30 * HOUR, mid: 0.45 },
-  { outcome: 1104, name: "Recurring", venue: null, fields: { class: "priceBucket", underlying: "BTC", period: "1d" }, expiry: NOW + 12 * HOUR, mid: 0.2 },
-  { outcome: 1105, name: "template:binaryPrice", venue: "skew", fields: { perp: "SOL", threshold: "250", time: "20261222-1200" }, expiry: NOW + 50 * HOUR, mid: 0.08 },
-  { outcome: 1106, name: "template:binaryPrice", venue: "fox", fields: { perp: "BTC", threshold: "95000", time: "20261219-1800" }, expiry: NOW + HOUR, mid: 0.91 },
-].map((o) => ({ ...o, sides: ["Yes", "No"], quote: "USDC", spread_c: 1, book_t: NOW - 30e3 }));
-const BACKFILL_AT = Date.parse("2026-12-11T18:00:00Z");
-// ids 0-799 came from the backfill (archived 11-12 Dec); 800-1099 from the live collector, one every 15 minutes up to now;
-// every 7th id has no settlement (removed unsettled, or not visible)
+  { outcome: 1101, venue: "out", fields: { perp: "BTC", threshold: "100000", time: "20261220-0800" }, expiry: NOW + 6 * HOUR, mid: 0.62 },
+  { outcome: 1102, venue: "out", fields: { perp: "xyz:GOLD", threshold: "3682.9", time: "20261219-2200" }, expiry: NOW + 2 * HOUR, mid: 0.31 },
+  { outcome: 1103, venue: "fox", fields: { perp: "ETH", threshold: "4000", time: "20261221-0000" }, expiry: NOW + 30 * HOUR, mid: 0.45 },
+  { outcome: 1104, name: "Recurring", venue: null, quote: "USDH", fields: { class: "priceBucket", underlying: "BTC", period: "1d" }, expiry: null, mid: 0.2 },
+  { outcome: 1105, venue: "skew", fields: { perp: "SOL", threshold: "250", time: "20261222-1200" }, expiry: NOW + 50 * HOUR, mid: 0.08 },
+  { outcome: 1106, venue: "fox", fields: { perp: "BTC", threshold: "95000", time: "20261219-1800" }, expiry: NOW + HOUR, mid: 0.91 },
+].map((o) => ({ outcome: o.outcome, name: o.name ?? "binaryPrice", venue: o.venue, sides: ["Yes", "No"], quote: o.quote ?? "USDC",
+  expiry: o.expiry == null ? null : isoS(o.expiry), fields: o.fields, mid: o.mid, spread_c: 1, book_t: NOW - 30e3 }));
+const BACKFILL_AT = Date.parse("2026-12-11T18:00:00Z"), MAY = Date.parse("2026-05-10T00:00:00Z"), REC_START = Date.parse("2026-12-04T23:55:00Z");
+// ids 0-799 came from the backfill (archived 11-12 Dec): 0-699 expired May-Oct, before the record, so they have no book;
+// 700-799 expired 5-9 Dec, recorded but archived days later. 800-1099 from the live collector, one every 15 minutes up to
+// now, archived two minutes after expiry. Every 7th id has no settlement (removed unsettled, or not visible).
 const ARCHIVE = [];
 for (let id = 0; id < 1100; id++) {
   if (id % 7 === 3) continue;
-  const live = id >= 800;
-  ARCHIVE.push({ outcome: id, venue: VENUES[id % 3], name: id % 11 === 0 ? "Recurring" : "template:binaryPrice",
-    settleFraction: id % 5 === 0 ? "0.5" : id % 2 ? "1.0" : "0.0", details: "template",
-    archived: live ? NOW - (1100 - id) * 15 * 60e3 : BACKFILL_AT + id * 60e3, source: live ? "live" : "backfill" });
+  const live = id >= 800, archived = live ? NOW - (1100 - id) * 15 * 60e3 : BACKFILL_AT + id * 60e3;
+  const expiry = live ? archived - 2 * 60e3 : id < 700 ? MAY + id * 6 * HOUR : Date.parse("2026-12-05T00:00:00Z") + (id - 700) * HOUR;
+  ARCHIVE.push({ outcome: id, venue: VENUES[id % 3], name: id % 11 === 0 ? "Recurring" : "binaryPrice",
+    settleFraction: id % 5 === 0 ? 0.5 : id % 2 ? 1 : 0, details: "", archived, source: live ? "live" : "backfill", expiry,
+    recording_since: id < 700 ? null : live ? expiry - 2 * DAY : REC_START });
 }
+const NOTE = { list: "Prices on Hyperliquid's outcome markets (HIP-4), from Stray's record of each active outcome's book.",
+  detail: "Prices on Hyperliquid's outcome markets (HIP-4).", book: "Stray's minute record of the outcome's merged book on Hyperliquid.",
+  settlements: "Hyperliquid's settlement results, from Stray's archive. Outcomes don't settle in id order, so a lower id can join the archive after you've paged past it.",
+  venues: "Activity on Hyperliquid's outcome markets per venue (the outcome's deployer) and closed UTC day." };
+const DEFINITIONS = {
+  face: "Contracts traded × 1: the most a contract can pay at settlement (its face value), in the outcome's quote token.",
+  cash: "What the taking side paid (Stray's own method). Each print is read on side 0 at price p for s contracts: p × s when the taker bought side 0, (1 − p) × s when the taker sold side 0, which is the same as buying side 1 at 1 − p.",
+  yes_side: "Side 0's notional only: p × s for every print, whichever way the taker went, as some trackers count.",
+};
 const outcomeSpec = (id) => {
   const o = OPEN.find((x) => x.outcome === id);
-  if (o) return { outcome: id, name: o.name, venue: o.venue, sides: o.sides, quote: o.quote, expiry: o.expiry, fields: o.fields, status: "open", settlement: null, recording_since: iso(NOW - 3 * DAY), mid: o.mid, spread_c: o.spread_c, book_t: o.book_t };
+  if (o) return { ...o, status: "active", settlement: null, recording_since: isoS(NOW - 3 * DAY), note: NOTE.detail };
   const s = ARCHIVE.find((x) => x.outcome === id);
-  if (s) return { outcome: id, name: s.name, venue: s.venue, sides: ["Yes", "No"], quote: "USDC", expiry: s.archived - 60e3, fields: { perp: "BTC", threshold: "90000" }, status: "settled",
-    settlement: { settleFraction: s.settleFraction, details: s.details, archived: s.archived, source: s.source }, recording_since: iso(s.archived - 2 * DAY) };
+  if (s) return { outcome: id, name: s.name, venue: s.venue, sides: ["Yes", "No"], quote: "USDC", expiry: isoS(s.expiry), fields: { perp: "BTC", threshold: "90000" },
+    mid: null, spread_c: null, book_t: null, status: "settled",
+    settlement: { settleFraction: s.settleFraction, details: s.details, archived: s.archived, source: s.source },
+    recording_since: s.recording_since == null ? null : isoS(s.recording_since), note: NOTE.detail };
   return null;
 };
+const UNKNOWN_OUTCOME = "Unknown outcome. See /v1/outcomes for active outcomes and /v1/settlements for settled ones.";
 const iso = (t) => new Date(t).toISOString();
 
 export const state = { snapshotDown: false, drawMarkets: 0 };   // switches a test can flip
@@ -103,34 +120,47 @@ function api(path, q) {
   }
   if (path === "/v1/basis/HYPE") return { coin: "HYPE", step_min: 60, rows: ts().map((t) => ({ t, basis_bps: 3 })) };
 
-  // outcome routes (ids are numbers in the path)
-  if (path === "/v1/outcomes") return { t: NOW - 30e3, outcomes: OPEN };
-  let r = /^\/v1\/outcomes\/(\d+)(\/book)?$/.exec(path);
+  // outcome routes (ids are numbers in the path), as stray.fi's outcomes.js answers them
+  if (path === "/v1/outcomes") return { t: NOW - 30e3, outcomes: OPEN, note: NOTE.list };
+  let r = /^\/v1\/outcomes\/([^/]+)(\/book)?$/.exec(path);
   if (r) {
+    if (!/^\d{1,9}$/.test(r[1])) return { __status: 400, error: "An outcome id is its number, e.g. /v1/outcomes/66920. Hyperliquid's #coin name isn't an id. See /v1/outcomes." };
     const id = Number(r[1]), spec = outcomeSpec(id);
-    if (!spec) return { __status: 404, error: "Unknown outcome. See /v1/outcomes." };
+    if (!spec) return { __status: 404, error: UNKNOWN_OUTCOME };
     if (!r[2]) return spec;
-    if (to - from > 7 * DAY) return { __status: 400, error: "from and to are milliseconds; at most 7 days per call." };
-    const step = Math.max(1, Math.min(1440, +q.get("step") || 1)), end = Math.min(to, spec.settlement?.archived ?? NOW), start = Math.max(from, Date.parse(spec.recording_since));
-    const rows = [];
-    for (let t = Math.ceil(start / (step * 60e3)) * step * 60e3, i = 0; t <= end; t += step * 60e3, i++) {
-      const mid = Math.round((0.5 + 0.1 * Math.sin(i / 5)) * 1000) / 1000;
-      rows.push({ t, mid, mid1: Math.round((1 - mid) * 1000) / 1000, spread_c: 1 + (i % 3), bid: { "1c": 500 + i, "2c": 1500, "5c": 4000 }, ask: { "1c": 400, "2c": 1200, "5c": 3500 } });
+    const bTo = Number(q.get("to") || NOW), bFrom = Number(q.get("from") || bTo - DAY), step = Number(q.get("step") || 1);
+    if (!(bTo > bFrom && bTo - bFrom <= 7 * DAY)) return { __status: 400, error: "from and to are Unix milliseconds, from before to; at most 7 days per call." };
+    if (!(Number.isInteger(step) && step >= 1 && step <= 1440)) return { __status: 400, error: "step is whole minutes, 1 to 1440." };
+    const since = spec.recording_since == null ? null : Date.parse(spec.recording_since);
+    const stop = Math.min(bTo, spec.status === "settled" ? Date.parse(spec.expiry) : NOW), rows = [];
+    if (since != null) {
+      for (let t = Math.ceil(Math.max(bFrom, since) / (step * 60e3)) * step * 60e3, i = 0; t <= stop; t += step * 60e3, i++) {
+        const mid = Math.round((0.5 + 0.1 * Math.sin(i / 5)) * 1000) / 1000;
+        rows.push({ t, mid, mid1: Math.round((1 - mid) * 1000) / 1000, spread_c: 1 + (i % 3), bid: { "1c": 500 + i, "2c": 1500, "5c": 4000 }, ask: { "1c": 400, "2c": 1200, "5c": null } });
+      }
     }
-    return { outcome: id, step_min: step, recording_since: spec.recording_since, rows };
+    const before = since == null ? `Stray hasn't recorded outcome ${id}'s book.` : bFrom < since ? `Stray's record of outcome ${id} starts ${new Date(since).toUTCString().slice(5, 16).replace(/^0/, "")}.` : null;
+    return { outcome: id, from: bFrom, to: bTo, step_min: step, rows, recording_since: spec.recording_since, note: NOTE.book + (before ? " " + before : "") };
   }
   if (path === "/v1/settlements") {
-    const after = q.get("after") == null ? -1 : Number(q.get("after")), limit = Number(q.get("limit") || 100), venue = q.get("venue");
-    if (!(limit >= 1 && limit <= 500)) return { __status: 400, error: "limit is 1 to 500." };
-    const rows = ARCHIVE.filter((s) => s.outcome > after && (!venue || s.venue === venue));
-    const page = rows.slice(0, limit);
-    return { settlements: page, next: rows.length > limit ? page.at(-1).outcome : null };
+    const after = q.get("after") || "", limit = q.get("limit") || "500", venue = q.get("venue") || "";
+    if (after && !/^\d{1,9}$/.test(after)) return { __status: 400, error: "after is an outcome id (a whole number): the next value from the page before." };
+    if (!/^\d{1,3}$/.test(limit) || +limit < 1 || +limit > 500) return { __status: 400, error: "limit is 1 to 500." };
+    if (venue && !/^[A-Za-z0-9_.-]{1,40}$/.test(venue)) return { __status: 400, error: "venue is a venue name, as in /v1/outcome-venues." };
+    const rows = ARCHIVE.filter((s) => s.outcome > (after ? +after : -1) && (!venue || s.venue === venue));
+    const page = rows.slice(0, +limit).map(({ outcome, venue: v, name, settleFraction, details, archived, source }) => ({ outcome, venue: v, name, settleFraction, details, archived, source }));
+    return { settlements: page, next: rows.length > +limit ? page.at(-1).outcome : null, note: NOTE.settlements };
   }
   if (path === "/v1/outcome-venues") {
-    const days = Number(q.get("days") || 7), today = Math.floor(NOW / DAY) * DAY;
-    const dayList = Array.from({ length: days }, (_, i) => new Date(today - (days - 1 - i) * DAY).toISOString().slice(0, 10));
-    return { t: NOW - 60e3, days, venues: VENUES.map((venue, v) => ({ venue, days: dayList.map((day, i) => ({ day, face: 10_000 * (v + 1) + i, cash: 4_000 * (v + 1) + i, yes_side: 5_000 * (v + 1), prints: 300 + i, traded: 40 + v, settled: 35 + v })) })),
-      definitions: { face: "Contracts traded, each counted at 1 USDC.", cash: "Contracts times the price paid on the side that printed.", yes_side: "Prints on the first side only." } };
+    const days = q.get("days") || "7";
+    if (!/^\d{1,2}$/.test(days) || +days < 1 || +days > 30) return { __status: 400, error: "days is 1 to 30 closed UTC days." };
+    const today = Math.floor(NOW / DAY) * DAY, rows = [];
+    for (let i = +days; i >= 1; i--) {
+      const day = new Date(today - i * DAY).toISOString().slice(0, 10);
+      VENUES.forEach((venue, v) => rows.push({ day, venue, listed: 60 + v, traded: 40 + v, settled: 35 + v, prints: 300 + i,
+        face: 10_000 * (v + 1) + i, cash: 4_000.5 * (v + 1) + i, yes_side: 5_000.25 * (v + 1) }));
+    }
+    return { days: +days, rows, definitions: DEFINITIONS, note: NOTE.venues };
   }
 
   // routes that take a market

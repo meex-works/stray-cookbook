@@ -598,8 +598,8 @@ const PRICE_NOTE = "mid is the market's price for the first side (sides[0]), 0 t
   "These are prices on Hyperliquid's market, not a probability Stray assigns.";
 const SETTLE_NOTE = "settleFraction is what each contract of the first side (sides[0]) paid at settlement, 0 to 1 in the quote token; " +
   "each contract of the second side paid 1 minus that.";
-const outcomeId = z.number().int().min(0).max(1e9).describe("The outcome's id, a whole number (from stray_outcomes or stray_settlements).");
-const venueArg = z.string().regex(/^[A-Za-z0-9]{1,12}$/, "a venue's short name").describe("A venue's short name, as stray_outcomes shows it.");
+const outcomeId = z.number().int().min(0).max(999_999_999).describe("The outcome's id, a whole number (from stray_outcomes or stray_settlements).");
+const venueArg = z.string().regex(/^[A-Za-z0-9_.-]{1,40}$/, "a venue's name").describe("A venue's name (the outcome's deployer), as stray_outcomes shows it.");
 // expiry as the API gives it: Unix ms, an ISO time, or a template's YYYYMMDD-HHMM (UTC)
 const toMs = (x) => (typeof x === "number" ? x : typeof x !== "string" ? NaN
   : /^\d{8}-\d{4}$/.test(x) ? Date.UTC(+x.slice(0, 4), +x.slice(4, 6) - 1, +x.slice(6, 8), +x.slice(9, 11), +x.slice(11, 13)) : Date.parse(x));
@@ -631,12 +631,12 @@ tool("stray_outcomes", "Outcome markets open now",
   });
 
 tool("stray_outcome", "One outcome market",
-  "One outcome market by id: its name, venue, sides, quote token, expiry and template fields; whether it is open or settled, and the settlement " +
+  "One outcome market by id: its name, venue, sides, quote token, expiry and template fields; whether it is active or settled, and the settlement " +
   "if there is one (settleFraction: what each contract of the first side paid, 0 to 1 in the quote token; the second side paid 1 minus that); " +
   "and when Stray's record of it starts. With book: its recorded book over a window (at most 7 days a call; a settled outcome's window ends at " +
-  "its settlement unless you set end): each side's mid (mid, mid1), the spread in cents, and USDC resting within 1, 2 and 5 cents of the mid " +
-  "on each side, with the window's first, last, low and high mid. A mid is the market's price, not a probability Stray assigns. " +
-  "1 API call, 2 with book.",
+  "its expiry unless you set end): each side's mid (mid, mid1), the spread in cents, and the amount resting within 1, 2 and 5 cents of the mid " +
+  "on each side (in the quote token), with the window's first, last, low and high mid. A mid is the market's price, not a probability Stray " +
+  "assigns. 1 API call, 2 with book.",
   { id: outcomeId, book: z.boolean().default(false).describe("Also return the recorded book over a window."),
     hours: hours(24, 168), step: step(60), end: endArg },
   "Hyperliquid's outcome markets (HIP-4), from Stray's record",
@@ -645,7 +645,9 @@ tool("stray_outcome", "One outcome market",
     if (Number.isFinite(d.settlement?.archived)) d.settlement = { ...d.settlement, archived_time: iso(d.settlement.archived) };
     const at = iso(d.t) ?? d.book_time;
     if (!book) return { ...(at ? { as_of: at } : {}), ...d, price_note: PRICE_NOTE, ...(d.settlement ? { settle_note: SETTLE_NOTE } : {}) };
-    const settledAt = d.settlement?.archived;
+    // a settled outcome's book stops at its expiry; archived is when Stray's archive saved the result (for the backfill,
+    // days or months later), so it only stands in when there is no expiry
+    const settledAt = d.status === "settled" || d.settlement ? Math.min(...[toMs(d.expiry), d.settlement?.archived].filter(Number.isFinite)) : NaN;
     const sp = span(h, end ?? (Number.isFinite(settledAt) && settledAt < Date.now() ? iso(settledAt) : undefined));
     const b = await api.get(`/outcomes/${id}/book`, { ...sp, step: s });
     const s0 = series(b);
@@ -662,12 +664,13 @@ tool("stray_outcome", "One outcome market",
   });
 
 tool("stray_settlements", "Outcome settlements",
-  "Stray's permanent copy of Hyperliquid's outcome settlements, in order of outcome id, back to the first outcome (May 2026): each settled " +
+  "Stray's durable copy of Hyperliquid's outcome settlements, in order of outcome id, back to the first outcome (May 2026): each settled " +
   "outcome's id, venue, name, settleFraction (what each contract of the first side paid, 0 to 1 in the quote token; the second side paid 1 minus " +
   "that), details, when Stray archived it, and its source (Stray's live collector, or the backfill from outcome 0). Filter by venue; page with " +
-  "after (pass the response's next). Hyperliquid's API holds these too: this is an independent copy, not the only record. One API call.",
+  "after (pass the response's next). Outcomes don't settle in id order, so a lower id can join the archive after you've paged past it. " +
+  "Hyperliquid's API holds these too: this is an independent copy, not the only record. One API call.",
   { venue: venueArg.optional(),
-    after: z.number().int().min(0).max(1e9).optional().describe("Only outcomes with ids after this one: the previous page's next."),
+    after: z.number().int().min(0).max(999_999_999).optional().describe("Only outcomes with ids after this one: the previous page's next."),
     limit: z.number().int().min(1).max(500).default(50).describe("How many, 1 to 500. Default 50.") },
   "Stray's settlement archive, a copy of Hyperliquid's outcome settlements",
   async ({ venue, after, limit }, api) => {
@@ -678,13 +681,27 @@ tool("stray_settlements", "Outcome settlements",
   });
 
 tool("stray_outcome_venues", "Outcome venues by day",
-  "Activity on Hyperliquid's outcome markets by venue (the deployer that lists them) and UTC day, over the last `days`: face volume (contracts " +
-  "traded, each counted at 1 USDC), cash volume (contracts times the price paid on the side that printed), yes-side volume (prints on the first " +
-  "side only, as some trackers count), prints, outcomes traded and outcomes settled. The response carries each definition. Volume counts every " +
-  "print, including a venue's own trading. One API call.",
-  { days: z.number().int().min(1).max(30).default(7).describe("UTC days back, 1 to 30. Default 7.") },
+  "Activity on Hyperliquid's outcome markets by venue (the outcome's deployer) and closed UTC day, over the last `days`: outcomes listed, traded " +
+  "and settled, prints, and three volumes in the quote token: face (contracts traded, each at its face value of 1), cash (what the taking side " +
+  "paid, Stray's own method) and yes-side (the first side's price times contracts for every print, as some trackers count). Adds each venue's " +
+  "totals over the window. The response carries each definition. Volume counts every print, including a venue's own trading. One API call.",
+  { days: z.number().int().min(1).max(30).default(7).describe("Closed UTC days back, 1 to 30. Default 7.") },
   "Stray's record of Hyperliquid's outcome trades and settlements",
-  async ({ days }, api) => { const b = await api.get("/outcome-venues", { days }); return { as_of: iso(b.t) ?? new Date().toISOString(), ...b }; });
+  async ({ days }, api) => {
+    const b = await api.get("/outcome-venues", { days });
+    const rows = Array.isArray(b.rows) ? b.rows : [];
+    const by = {};
+    for (const r of rows) {
+      const k = r.venue ?? "(no venue)", v = (by[k] ??= { days: 0, prints: 0, face: 0, cash: 0, yes_side: 0 });
+      v.days++;
+      for (const f of ["prints", "face", "cash", "yes_side"]) v[f] += Number.isFinite(Number(r[f])) ? Number(r[f]) : 0;
+    }
+    const totals = Object.entries(by).map(([venue, v]) => ({ venue, ...v, face: round(v.face, 2), cash: round(v.cash, 2), yes_side: round(v.yes_side, 2) }))
+      .sort((a, c) => c.face - a.face);
+    const last = rows.map((r) => Date.parse(r.day)).filter(Number.isFinite).reduce((a, x) => Math.max(a, x), -Infinity);
+    return { as_of: iso(b.t) ?? (Number.isFinite(last) ? iso(last + 24 * HOUR - 1e3) : new Date().toISOString()), ...b, by_venue: totals,
+      totals_note: "Each venue's sums over the window's closed UTC days, largest face volume first; listed, traded and settled are per day, so they aren't summed." };
+  });
 
 // ── prompts: the common questions, ready to ask ─────────────────────────────────────────────────────────────────
 
@@ -717,8 +734,9 @@ prompt("replay", "What did the book do?", "A past window from the record: the bo
 prompt("outcome", "An outcome market's price", "An outcome market's price and book over the last day, and its settlement if it has settled.",
   { outcome: z.string().describe("An outcome id, or words from its name or fields (e.g. BTC)") },
   ({ outcome }) => `Show the outcome market ${outcome} on Hyperliquid. If that is an id, use stray_outcome with it; otherwise find it with stray_outcomes ` +
-    "and match, and ask which one if several fit. Then use stray_outcome with book: true for the last 24 hours: the market's price (mid) now and its " +
-    "first, low and high in the window, the spread in cents, and USDC resting within 1, 2 and 5 cents of the mid, and the settlement if it has " +
-    "settled. Call the mid the market's price, not a probability, and say nothing about how the outcome will settle.");
+    "and match, and ask which one if several fit. Then use stray_outcome with book: true (24 hours, ending at its expiry if it has settled): the " +
+    "market's price (mid) at the end of the window and its first, low and high, the spread in cents, the amount resting within 1, 2 and 5 cents " +
+    "of the mid, and the settlement if it has settled. Call the mid the market's price, not a probability, and say nothing about how the outcome " +
+    "will settle.");
 
 await server.connect(new StdioServerTransport());

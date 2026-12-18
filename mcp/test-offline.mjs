@@ -219,15 +219,16 @@ await check("bad market names never reach the URL", async () => {
 await check("outcomes: open markets soonest expiry first, by venue and by words, with counts and the price note", async () => {
   const { out, calls } = await call("stray_outcomes", {});
   assert.equal(calls, 1); assert.equal(out.open, 6); assert.deepEqual(out.open_by_venue, { out: 2, fox: 2, "(no venue)": 1, skew: 1 });
-  assert.deepEqual(out.outcomes.map((o) => o.outcome), [1106, 1102, 1101, 1104, 1103, 1105]);
-  assert.ok(out.outcomes[0].expiry_time && out.outcomes[0].book_time); assert.match(out.price_note, /not a probability Stray assigns/);
+  assert.deepEqual(out.outcomes.map((o) => o.outcome), [1106, 1102, 1101, 1103, 1105, 1104], "ISO expiries in order; no expiry last");
+  assert.match(out.outcomes[0].expiry, /^2\d{3}-/); assert.ok(out.outcomes[0].book_time); assert.match(out.price_note, /not a probability Stray assigns/);
+  assert.equal(out.outcomes.at(-1).quote, "USDH", "the quote token passes through as the API gives it");
   const fox = (await call("stray_outcomes", { venue: "FOX" })).out; assert.deepEqual(fox.outcomes.map((o) => o.outcome), [1106, 1103]);
   const btc = (await call("stray_outcomes", { match: "btc", limit: 1 })).out;
   assert.equal(btc.matched, 3); assert.equal(btc.outcomes.length, 1); assert.ok(btc.rows_note);
 });
 await check("outcome: the spec alone is one call; with book, two, with the window's first, last, low and high", async () => {
   const a = await call("stray_outcome", { id: 1101 });
-  assert.equal(a.calls, 1); assert.equal(a.out.status, "open"); assert.equal(a.out.sides[0], "Yes"); assert.ok(a.out.price_note); assert.equal(a.out.settle_note, undefined);
+  assert.equal(a.calls, 1); assert.equal(a.out.status, "active"); assert.equal(a.out.sides[0], "Yes"); assert.ok(a.out.price_note); assert.equal(a.out.settle_note, undefined);
   const b = await call("stray_outcome", { id: 1101, book: true, hours: 6, step: 10 });
   assert.equal(b.calls, 2); assert.equal(b.out.api_calls, 2);
   const s = b.out.book.summary, rows = b.out.book.rows;
@@ -235,17 +236,24 @@ await check("outcome: the spec alone is one call; with book, two, with the windo
   assert.ok(s.low.mid <= s.first.mid && s.high.mid >= s.last.mid); assert.equal(s.last.mid, rows.at(-1).mid); assert.ok(Number.isFinite(s.spread_c_median));
   assert.equal(b.out.as_of, rows.at(-1).time); assert.equal(b.out.outcome.outcome, 1101);
 });
-await check("outcome: a settled outcome's book ends at its settlement, with the settlement note", async () => {
-  const { out } = await call("stray_outcome", { id: 1000, book: true });
-  const settled = out.outcome.settlement.archived;
-  assert.equal(out.outcome.status, "settled"); assert.ok(out.settle_note);
-  assert.equal(Date.parse(out.window.to), settled); assert.ok(out.book.rows.length > 0 && out.book.rows.at(-1).t <= settled);
+await check("outcome: a settled outcome's book ends at its expiry (not when the archive saved it), with the settlement note", async () => {
+  for (const id of [1000, 750]) {            // 1000: live, archived 2 minutes after expiry; 750: backfill, archived days after
+    const { out } = await call("stray_outcome", { id, book: true });
+    const expiry = Date.parse(out.outcome.expiry);
+    assert.equal(out.outcome.status, "settled"); assert.ok(out.settle_note); assert.ok(out.outcome.settlement.archived_time);
+    assert.ok(out.outcome.settlement.archived > expiry, `${id}: archived after expiry`);
+    assert.equal(Date.parse(out.window.to), expiry, `${id}: window ends at expiry`);
+    assert.ok(out.book.rows.length > 0 && out.book.rows.at(-1).t <= expiry, `${id}: rows up to expiry`);
+  }
+  const never = (await call("stray_outcome", { id: 100, book: true })).out;   // settled before Stray recorded outcomes
+  assert.equal(never.book.rows.length, 0); assert.match(never.book.note, /hasn't recorded outcome 100's book/); assert.ok(never.book.rows_note);
 });
 await check("outcome: an unknown id and a window before the record are errors that say why", async () => {
   assert.match((await call("stray_outcome", { id: 99999 })).err, /404: Unknown outcome/);
   assert.match((await call("stray_outcome", { id: 1101, book: true, end: new Date(NOW - 10 * 24 * HOUR).toISOString() })).err, /record of it starts/);
   assert.equal((await client.callTool({ name: "stray_outcome", arguments: { id: -1 } })).isError, true);
   assert.equal((await client.callTool({ name: "stray_outcome", arguments: { id: 1.5 } })).isError, true);
+  assert.equal((await client.callTool({ name: "stray_outcome", arguments: { id: 1e9 } })).isError, true, "ids are at most 9 digits, as the API takes them");
 });
 await check("settlements: pages by id with a venue filter; next ends the archive", async () => {
   const a = (await call("stray_settlements", { venue: "fox", limit: 200 })).out;
@@ -254,10 +262,18 @@ await check("settlements: pages by id with a venue filter; next ends the archive
   const b = (await call("stray_settlements", { venue: "fox", after: a.next, limit: 200 })).out;
   assert.ok(b.settlements[0].outcome > a.next); assert.equal(b.next, null); assert.match(b.next_note, /end of the archive/);
   assert.equal((await client.callTool({ name: "stray_settlements", arguments: { limit: 501 } })).isError, true);
+  assert.equal(typeof a.settlements[0].settleFraction, "number"); assert.match(a.note, /don't settle in id order/);
+  const odd = (await call("stray_settlements", { venue: "a.b-c_d" })).out;              // the API's venue pattern, not a narrower one
+  assert.equal(odd.settlements.length, 0); assert.equal(odd.next, null);
+  assert.equal((await client.callTool({ name: "stray_settlements", arguments: { venue: "a/b" } })).isError, true);
 });
-await check("outcome_venues: the API's volumes and definitions pass through", async () => {
-  const { out } = await call("stray_outcome_venues", { days: 3 });
-  assert.equal(out.venues.length, 3); assert.equal(out.venues[0].days.length, 3); assert.ok(out.definitions.face && out.definitions.cash && out.definitions.yes_side);
+await check("outcome_venues: the API's rows and definitions pass through, with each venue's totals", async () => {
+  const { out, calls } = await call("stray_outcome_venues", { days: 3 });
+  assert.equal(calls, 1); assert.equal(out.rows.length, 9); assert.ok(out.rows.every((r) => r.day && r.venue && Number.isFinite(r.listed)));
+  assert.ok(out.definitions.face && out.definitions.cash && out.definitions.yes_side);
+  assert.deepEqual(out.by_venue.map((v) => v.venue), ["skew", "fox", "out"], "largest face volume first");
+  assert.deepEqual(out.by_venue[0], { venue: "skew", days: 3, prints: 906, face: 90006, cash: 36010.5, yes_side: 45002.25 });
+  assert.ok(out.totals_note); assert.match(out.as_of, /T23:59:59/);
 });
 
 // ── prompts and wording ──

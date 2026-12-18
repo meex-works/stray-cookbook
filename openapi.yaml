@@ -36,8 +36,8 @@ components:
       name: id
       in: path
       required: true
-      description: An outcome's id (a whole number; see /outcomes and /settlements).
-      schema: { type: integer, minimum: 0 }
+      description: An outcome's id, a whole number (see /outcomes and /settlements). Hyperliquid's coin names for the two sides (#774120) never go in a URL.
+      schema: { type: integer, minimum: 0, maximum: 999999999 }
     from:
       name: from
       in: query
@@ -147,8 +147,8 @@ components:
         name: { type: string }
         venue: { type: [string, "null"], description: "The deployer that lists it." }
         sides: { type: array, items: { type: string }, description: "The side names; mid is sides[0]'s price." }
-        quote: { type: string, description: "The quote token (USDC)." }
-        expiry: { type: [integer, string, "null"] }
+        quote: { type: [string, "null"], description: "The quote token, a dollar stablecoin such as USDC." }
+        expiry: { type: [string, "null"], format: date-time }
         fields: { type: object, description: "The template's fields (e.g. the perp, threshold and time of a price outcome)." }
         mid: { type: [number, "null"] }
         spread_c: { type: [number, "null"], description: "Spread in cents." }
@@ -159,18 +159,28 @@ components:
         outcome: { type: integer }
         venue: { type: [string, "null"] }
         name: { type: string }
-        settleFraction: { type: [number, string], description: "What each contract of the first side paid, 0 to 1 in the quote token; the second side paid 1 minus that." }
-        details: { type: string }
-        archived: { type: integer, description: "When Stray archived it, Unix ms." }
-        source: { type: string, enum: [live, backfill] }
+        settleFraction: { type: [number, "null"], description: "What each contract of the first side paid, 0 to 1 in the quote token; the second side paid 1 minus that." }
+        details: { type: string, description: "Hyperliquid's text for the result, often empty." }
+        archived: { type: [integer, "null"], description: "When Stray's archive saved it, Unix ms (for the backfill, when the backfill read it)." }
+        source: { type: [string, "null"], description: "How it reached the archive: Stray's live collector or the backfill." }
     OutcomeDetail:
       allOf:
         - { $ref: "#/components/schemas/Outcome" }
         - type: object
           properties:
-            status: { type: string, description: "Open or settled." }
-            settlement: { oneOf: [{ $ref: "#/components/schemas/Settlement" }, { type: "null" }] }
-            recording_since: { type: [string, "null"], format: date-time }
+            status: { type: string, enum: [active, settled, unknown], description: "unknown while Stray can't yet say." }
+            settlement:
+              description: Null until it settles.
+              oneOf:
+                - type: object
+                  properties:
+                    settleFraction: { type: [number, "null"] }
+                    details: { type: string }
+                    archived: { type: [integer, "null"] }
+                    source: { type: [string, "null"] }
+                - { type: "null" }
+            recording_since: { type: [string, "null"], format: date-time, description: "When Stray's record of its book starts; null if it was never recorded." }
+            note: { type: string }
     OutcomeBookRow:
       type: object
       properties:
@@ -182,18 +192,41 @@ components:
         ask: { $ref: "#/components/schemas/CentBands" }
     CentBands:
       type: object
-      description: USDC resting within 1, 2 and 5 cents of the mid on one side.
+      description: The amount resting within 1, 2 and 5 cents of the mid on one side, in the quote token; null where the book doesn't reach.
       properties: { "1c": { type: [number, "null"] }, "2c": { type: [number, "null"] }, "5c": { type: [number, "null"] } }
     VenueDay:
       type: object
+      description: One venue on one closed UTC day. Volumes are in the quote token; every print is read on the first side, at price p for s contracts.
       properties:
         day: { type: string, format: date }
-        face: { type: number, description: "Contracts traded, each counted at 1 USDC." }
-        cash: { type: number, description: "Contracts times the price paid on the side that printed." }
-        yes_side: { type: number, description: "Prints on the first side only, as some trackers count." }
+        venue: { type: [string, "null"] }
+        listed: { type: integer, description: "Outcomes listed." }
+        traded: { type: integer, description: "Outcomes with a print." }
+        settled: { type: integer, description: "Outcomes settled." }
         prints: { type: integer }
-        traded: { type: integer, description: "Outcomes with a print that day." }
-        settled: { type: integer, description: "Outcomes settled that day." }
+        face: { type: number, description: "Contracts traded times 1: the most a contract can pay at settlement (its face value)." }
+        cash: { type: number, description: "What the taking side paid: p times s when the taker bought the first side, (1 - p) times s when it sold the first side. Stray's own method." }
+        yes_side: { type: number, description: "The first side's notional only: p times s for every print, whichever way the taker went, as some trackers count." }
+    OutcomeBook:
+      type: object
+      properties:
+        outcome: { type: integer }
+        from: { type: integer }
+        to: { type: integer }
+        step_min: { type: integer }
+        rows: { type: array, items: { $ref: "#/components/schemas/OutcomeBookRow" } }
+        recording_since: { type: [string, "null"], format: date-time }
+        note: { type: string, description: "Says where the record starts when the window begins before it." }
+    OutcomeVenues:
+      type: object
+      properties:
+        days: { type: integer }
+        rows: { type: array, items: { $ref: "#/components/schemas/VenueDay" } }
+        definitions:
+          type: object
+          description: How each volume is counted, in the words of stray.fi/docs.
+          properties: { face: { type: string }, cash: { type: string }, yes_side: { type: string } }
+        note: { type: string }
   responses:
     Ok:
       description: OK
@@ -377,62 +410,56 @@ paths:
           description: OK
           content:
             application/json:
-              schema: { type: object, properties: { t: { type: integer }, outcomes: { type: array, items: { $ref: "#/components/schemas/Outcome" } } } }
+              schema: { type: object, properties: { t: { type: integer }, outcomes: { type: array, items: { $ref: "#/components/schemas/Outcome" } }, note: { type: string } } }
         "4XX": { $ref: "#/components/responses/Problem" }
         "5XX": { $ref: "#/components/responses/Problem" }
   /outcomes/{id}:
     get:
       operationId: getOutcome
-      summary: One outcome by id, open or settled, with its settlement and when Stray's record of it starts
+      summary: One outcome by id, active or settled, with its settlement and when Stray's record of it starts
       parameters: [{ $ref: "#/components/parameters/outcome" }]
       responses: { "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/OutcomeDetail" } } } }, "4XX": { $ref: "#/components/responses/Problem" }, "5XX": { $ref: "#/components/responses/Problem" } }
   /outcomes/{id}/book:
     get:
       operationId: getOutcomeBook
-      summary: An outcome's recorded book, minute by minute (each side's mid, spread, USDC within 1, 2 and 5 cents). At most 7 days per call.
+      summary: An outcome's recorded book, minute by minute (each side's mid, spread, the amount within 1, 2 and 5 cents). At most 7 days per call.
       parameters: [{ $ref: "#/components/parameters/outcome" }, { $ref: "#/components/parameters/from" }, { $ref: "#/components/parameters/to" }, { $ref: "#/components/parameters/step" }]
       responses:
         "200":
           description: OK
           content:
             application/json:
-              schema: { type: object, properties: { outcome: { type: integer }, step_min: { type: integer }, recording_since: { type: [string, "null"] }, rows: { type: array, items: { $ref: "#/components/schemas/OutcomeBookRow" } } } }
+              schema: { $ref: "#/components/schemas/OutcomeBook" }
         "4XX": { $ref: "#/components/responses/Problem" }
         "5XX": { $ref: "#/components/responses/Problem" }
   /settlements:
     get:
       operationId: listSettlements
       summary: Stray's copy of every outcome settlement back to the first outcome, in order of id, a page at a time
-      description: An independent copy; Hyperliquid's API holds these too. Pass the response's next as after for the next page; next is null at the end.
+      description: A durable, independent copy; Hyperliquid's API holds these too. Pass the response's next as after for the next page; next is null at the end. Outcomes don't settle in id order, so a lower id can join the archive after you've paged past it; to stay current, read again from the lowest id that was still active.
       parameters:
-        - { name: after, in: query, description: "Only outcomes with ids after this one.", schema: { type: integer, minimum: 0 } }
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500 } }
-        - { name: venue, in: query, schema: { type: string } }
+        - { name: after, in: query, description: "Only outcomes with ids after this one.", schema: { type: integer, minimum: 0, maximum: 999999999 } }
+        - { name: limit, in: query, description: "Settlements per page. Default 500.", schema: { type: integer, minimum: 1, maximum: 500, default: 500 } }
+        - { name: venue, in: query, description: "Only this venue's outcomes.", schema: { type: string, pattern: "^[A-Za-z0-9_.-]{1,40}$" } }
       responses:
         "200":
           description: OK
           content:
             application/json:
-              schema: { type: object, properties: { settlements: { type: array, items: { $ref: "#/components/schemas/Settlement" } }, next: { type: [integer, "null"] } } }
+              schema: { type: object, properties: { settlements: { type: array, items: { $ref: "#/components/schemas/Settlement" } }, next: { type: [integer, "null"] }, note: { type: string } } }
         "4XX": { $ref: "#/components/responses/Problem" }
         "5XX": { $ref: "#/components/responses/Problem" }
   /outcome-venues:
     get:
       operationId: getOutcomeVenues
-      summary: Activity on the outcome markets by venue and UTC day (face, cash and yes-side volume, prints, outcomes traded and settled)
-      description: Volume counts every print, including a venue's own trading. The response carries each volume's definition.
-      parameters: [{ name: days, in: query, schema: { type: integer, minimum: 1 } }]
+      summary: Activity on the outcome markets by venue and closed UTC day (outcomes listed, traded and settled, prints, and face, cash and yes-side volume)
+      description: Volume counts every print, including a venue's own trading. definitions says how each volume is counted; cash is Stray's own method.
+      parameters: [{ name: days, in: query, description: "Closed UTC days. Default 7.", schema: { type: integer, minimum: 1, maximum: 30, default: 7 } }]
       responses:
         "200":
           description: OK
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  t: { type: integer }
-                  days: { type: integer }
-                  venues: { type: array, items: { type: object, properties: { venue: { type: string }, days: { type: array, items: { $ref: "#/components/schemas/VenueDay" } } } } }
-                  definitions: { type: object, additionalProperties: { type: string } }
+              schema: { $ref: "#/components/schemas/OutcomeVenues" }
         "4XX": { $ref: "#/components/responses/Problem" }
         "5XX": { $ref: "#/components/responses/Problem" }
