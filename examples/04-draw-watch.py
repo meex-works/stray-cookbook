@@ -25,7 +25,8 @@ def stamp(t):
 
 
 d, bands = reading()
-print(f"{stamp(d['t'])}  The Draw {d['draw']:.0f} ({d['band']})  " + "  ".join(f"{c} {m['draw']:.0f}" for c, m in d["markets"].items() if m))
+tensest = sorted(((c, m) for c, m in d["markets"].items() if m), key=lambda cm: -cm[1]["draw"])[:5]
+print(f"{stamp(d['t'])}  The Draw {d['draw']:.0f} ({d['band']})  most tense: " + "  ".join(f"{c} {m['draw']:.0f}" for c, m in tensest))
 
 if "--once" in sys.argv:
     top = max((c for c in d["markets"] if d["markets"][c]), key=lambda c: d["markets"][c]["draw"])
@@ -33,6 +34,7 @@ if "--once" in sys.argv:
     print(f"\nMost tense: {top} at {one['draw']:.0f} ({one['band']}). Components, 0 to 100:")
     for name, v in sorted(one["components"].items(), key=lambda kv: -(kv[1] or 0)):
         print(f"  {name:12} {v if v is not None else 'n/a':>5}")
+    print(f"\nTry it: python3 {sys.argv[0]}    (leave it running; it prints a line when any market changes band)")
     sys.exit()
 
 last_market = d["band"]

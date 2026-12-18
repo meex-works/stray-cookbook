@@ -12,7 +12,7 @@ import sys
 
 from stray import get, ms_ago, usd
 
-coin = (sys.argv[1] if len(sys.argv) > 1 else "BTC").upper()
+coin = sys.argv[1] if len(sys.argv) > 1 else "BTC"          # a Hyperliquid name, any case
 size = float(sys.argv[2]) if len(sys.argv) > 2 else 1_000_000
 side = (sys.argv[3] if len(sys.argv) > 3 else "buy").lower()
 take = "ask" if side == "buy" else "bid"
@@ -47,3 +47,4 @@ for venue in ("hyperliquid", "binance", "bybit", "okx"):
 share = snap.get("hyperliquid_share_of_depth_pct", {})
 if share:
     print("\nHyperliquid's share of the four venues' depth: " + ", ".join(f"{v}% within ±{k}" for k, v in share.items()))
+print(f"\nTry it: python3 {sys.argv[0]} {coin} {size * 4:.0f} {side}    (four times the size: where does each venue run out?)")

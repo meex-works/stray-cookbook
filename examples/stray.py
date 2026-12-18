@@ -9,8 +9,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-BASE = os.environ.get("STRAY_BASE_URL", "https://stray.fi/v1")
-CORE = ["BTC", "ETH", "HYPE", "SOL", "XRP", "DOGE", "BNB", "SUI"]
+BASE = os.environ.get("STRAY_BASE_URL", "https://stray.fi/v1")   # markets go by their Hyperliquid names: /v1/markets lists them
 
 
 class StrayError(Exception):

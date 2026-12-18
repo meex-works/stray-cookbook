@@ -8,13 +8,17 @@ all days. Past, not a forecast. Six calls.
 """
 import sys
 
-from stray import get
+from stray import StrayError, get
 
-coin = (sys.argv[1] if len(sys.argv) > 1 else "BTC").upper()
+coin = sys.argv[1] if len(sys.argv) > 1 else "BTC"          # a Hyperliquid name, any case
 
 print(f"{coin} funding, latest against all history (hourly equivalent)\n")
 for venue in ("hyperliquid", "binance", "bybit"):
-    s = get(f"funding/{coin}", venue=venue)["summary"]
+    try:
+        s = get(f"funding/{coin}", venue=venue)["summary"]
+    except StrayError as e:                                 # a venue that doesn't list the market
+        print(f"  {venue:12} {e}")
+        continue
     print(f"  {venue:12} {s['latest_annualized']:+8.1%} a year   percentile {s['latest_percentile']:>3}   since {s['since'][:10]}")
 
 print(f"\nAfter past days with funding like today's on Hyperliquid:\n")
@@ -26,3 +30,4 @@ for horizon in (1, 7, 30):
           f"   {a['p10']:+7.1%} {a['p50']:+7.1%} {a['p90']:+7.1%}   ({w['samples']} days)")
 
 print("\nDecile 1 = the lowest-funding tenth of days, 10 = the highest. Past moves, not a forecast.")
+print(f"\nTry it: python3 {sys.argv[0]} SOL    (another market: set its decile's spread beside all days')")

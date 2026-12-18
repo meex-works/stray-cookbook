@@ -23,9 +23,10 @@ def stray(path, **params):
 
 
 draw = stray("draw")
-print(f"The Draw: {draw['draw']} ({draw['band']})")
-for coin, m in draw["markets"].items():
-    print(f"  {coin:<5} {m['draw']:>5}  {m['band']}" if m else f"  {coin:<5}     -  no reading in the last 30 minutes")
+print(f"The Draw: {draw['draw']} ({draw['band']}). The most tense markets:")
+read = sorted(((c, m) for c, m in draw["markets"].items() if m), key=lambda cm: -cm[1]["draw"])
+for coin, m in read[:8]:
+    print(f"  {coin:<10} {m['draw']:>5}  {m['band']}")
 
 depth = stray("depth/BTC")["usd_within"]["1%"]
 print(f"BTC within 1% of mid: ${depth['bids']:,.0f} bids, ${depth['asks']:,.0f} asks")
