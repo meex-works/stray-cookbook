@@ -1,11 +1,18 @@
 openapi: 3.1.0
 info:
   title: Stray API
-  version: "1"
+  version: "1.2"
   description: |
-    A record of Hyperliquid perp markets: order-book depth, funding, open interest, flow, whale positioning and
-    liquidation levels, plus the same markets on Binance, Bybit and OKX. Responses are JSON; times are UTC;
-    fractions are decimals (-0.1379 = -13.79%). Everything describes the past or the present, not a forecast.
+    A record of Hyperliquid perp markets, on the main exchange and the builder-deployed (HIP-3) exchanges: order-book
+    depth, funding, open interest, flow, whale positioning and liquidation levels, plus the same markets on Binance,
+    Bybit and OKX where they list them. Also market data from Hyperliquid's outcome markets (HIP-4): each open
+    outcome's book and a copy of every settlement. Responses are JSON; times are UTC; fractions are decimals
+    (-0.1379 = -13.79%). Everything describes the past or the present, not a forecast. On an outcome market, a mid is
+    the market's price, not a probability Stray assigns.
+
+    Markets go by their Hyperliquid names (BTC, kPEPE, 2Z, xyz:NVDA). A request may use any case; the answer uses the
+    exact name. An unknown name, or a market without the feed a route reads, answers 404 with a message that points
+    to /markets, which lists every market, its feeds and when each feed's record starts.
     Full reference: https://stray.fi/docs
   license: { name: MIT, identifier: MIT }
 servers:
@@ -23,14 +30,14 @@ components:
       name: coin
       in: path
       required: true
-      description: A core market.
-      schema: { type: string, enum: [BTC, ETH, HYPE, SOL, XRP, DOGE, BNB, SUI] }
-    anyCoin:
-      name: coin
+      description: A market by its Hyperliquid name, any case (BTC, kPEPE, 2Z, or xyz:NVDA for a builder-deployed market; see /markets).
+      schema: { type: string, pattern: "^([A-Za-z0-9]{1,20}|[A-Za-z0-9]{1,12}:[A-Za-z0-9]{1,20})$" }
+    outcome:
+      name: id
       in: path
       required: true
-      description: A core market, or a HIP-3 market by its full name (e.g. xyz:NVDA; see /markets).
-      schema: { type: string }
+      description: An outcome's id (a whole number; see /outcomes and /settlements).
+      schema: { type: integer, minimum: 0 }
     from:
       name: from
       in: query
@@ -68,6 +75,125 @@ components:
       properties:
         fields: { type: array, items: { type: string } }
         rows: { type: array, items: { type: array } }
+    Market:
+      type: object
+      properties:
+        name: { type: string, description: "The exact Hyperliquid name." }
+        kind: { type: string, enum: [perp, spot] }
+        dex: { type: string, description: "The HIP-3 exchange (\"\" for the main exchange)." }
+        status: { type: string, enum: [active, paused, delisted] }
+        tier: { type: [string, "null"] }
+        oi_usd: { type: [number, "null"] }
+        recording_since: { type: object, additionalProperties: { type: string, format: date-time }, description: "When each feed's record starts (data, funding_history, flow, xv, whales, draw)." }
+        draw: { type: [object, "null"], description: "Whether the market's Draw is published (after 7 days of record)." }
+        delisted_at: { type: [number, string, "null"] }
+        paused_at: { type: [number, string, "null"] }
+        cex: { type: object, description: "The same market's symbols on Binance, Bybit and OKX, where they list it." }
+        note: { type: string }
+    Markets:
+      type: object
+      properties:
+        markets: { type: array, items: { type: string }, description: "Every recorded main-exchange perp (kept for older clients)." }
+        hip3: { type: array, items: { type: string }, description: "Every recorded HIP-3 perp (kept for older clients)." }
+        recording_since: { type: string, format: date-time, description: "When the first markets' record starts (kept for older clients)." }
+        hip3_recording_since: { type: string, format: date-time }
+        venues: { type: array, items: { type: string } }
+        count: { type: integer }
+        list: { type: array, items: { $ref: "#/components/schemas/Market" } }
+        as_of: { type: [string, "null"], format: date-time }
+        note: { type: string }
+    SnapshotMarket:
+      type: object
+      properties:
+        coin: { type: string }
+        kind: { type: string }
+        dex: { type: string }
+        tier: { type: [string, "null"] }
+        t: { type: integer, description: "The row's time, Unix ms." }
+        mark: { type: [number, "null"] }
+        mid: { type: [number, "null"] }
+        oracle: { type: [number, "null"] }
+        funding: { type: [number, "null"], description: "Hourly funding rate (a fraction)." }
+        oi: { type: [number, "null"], description: "Open interest in coins." }
+        oi_usd: { type: [number, "null"] }
+        vol24: { type: [number, "null"], description: "24-hour volume in USD." }
+        premium: { type: [number, "null"] }
+        impact: { type: [array, "null"], items: { type: number } }
+        usd_within: { $ref: "#/components/schemas/Bands" }
+        depth_1pct_usd: { type: [number, "null"], description: "USD within ±1% of mid, both sides." }
+        spread_bps: { type: [number, "null"] }
+        book_age_ms: { type: [integer, "null"] }
+        draw:
+          type: [object, "null"]
+          description: The market's latest Draw, where one is published.
+          properties: { draw: { type: number }, band: { type: string }, t: { type: integer }, published: { type: boolean } }
+    Snapshot:
+      type: object
+      properties:
+        t: { type: integer }
+        as_of: { type: string, format: date-time }
+        age_s: { type: integer }
+        stale: { type: boolean, description: "true when the newest minute is over 180 seconds old." }
+        count: { type: integer, description: "Markets after the filters, before limit." }
+        sort: { type: string }
+        order: { type: string, enum: [asc, desc] }
+        markets: { type: array, items: { $ref: "#/components/schemas/SnapshotMarket" } }
+        note: { type: string }
+    Outcome:
+      type: object
+      description: An outcome market (HIP-4). mid is the market's price for the first side, 0 to 1 in the quote token.
+      properties:
+        outcome: { type: integer, description: "The outcome's id." }
+        name: { type: string }
+        venue: { type: [string, "null"], description: "The deployer that lists it." }
+        sides: { type: array, items: { type: string }, description: "The side names; mid is sides[0]'s price." }
+        quote: { type: string, description: "The quote token (USDC)." }
+        expiry: { type: [integer, string, "null"] }
+        fields: { type: object, description: "The template's fields (e.g. the perp, threshold and time of a price outcome)." }
+        mid: { type: [number, "null"] }
+        spread_c: { type: [number, "null"], description: "Spread in cents." }
+        book_t: { type: [integer, "null"], description: "The time of the book the mid comes from, Unix ms." }
+    Settlement:
+      type: object
+      properties:
+        outcome: { type: integer }
+        venue: { type: [string, "null"] }
+        name: { type: string }
+        settleFraction: { type: [number, string], description: "What each contract of the first side paid, 0 to 1 in the quote token; the second side paid 1 minus that." }
+        details: { type: string }
+        archived: { type: integer, description: "When Stray archived it, Unix ms." }
+        source: { type: string, enum: [live, backfill] }
+    OutcomeDetail:
+      allOf:
+        - { $ref: "#/components/schemas/Outcome" }
+        - type: object
+          properties:
+            status: { type: string, description: "Open or settled." }
+            settlement: { oneOf: [{ $ref: "#/components/schemas/Settlement" }, { type: "null" }] }
+            recording_since: { type: [string, "null"], format: date-time }
+    OutcomeBookRow:
+      type: object
+      properties:
+        t: { type: integer }
+        mid: { type: [number, "null"], description: "The first side's price." }
+        mid1: { type: [number, "null"], description: "The second side's price." }
+        spread_c: { type: [number, "null"] }
+        bid: { $ref: "#/components/schemas/CentBands" }
+        ask: { $ref: "#/components/schemas/CentBands" }
+    CentBands:
+      type: object
+      description: USDC resting within 1, 2 and 5 cents of the mid on one side.
+      properties: { "1c": { type: [number, "null"] }, "2c": { type: [number, "null"] }, "5c": { type: [number, "null"] } }
+    VenueDay:
+      type: object
+      properties:
+        day: { type: string, format: date }
+        face: { type: number, description: "Contracts traded, each counted at 1 USDC." }
+        cash: { type: number, description: "Contracts times the price paid on the side that printed." }
+        yes_side: { type: number, description: "Prints on the first side only, as some trackers count." }
+        prints: { type: integer }
+        traded: { type: integer, description: "Outcomes with a print that day." }
+        settled: { type: integer, description: "Outcomes settled that day." }
   responses:
     Ok:
       description: OK
@@ -77,24 +203,40 @@ components:
         X-Quota-Remaining: { $ref: "#/components/headers/X-Quota-Remaining" }
       content: { application/json: { schema: { type: object } } }
     Problem:
-      description: "400 bad parameter, 401 bad key, 402 no active plan, 403 Pro only, 404 unknown market, 429 over a limit (see Retry-After), 502 upstream unavailable"
+      description: "400 bad parameter, 401 bad key, 402 no active plan, 403 Pro only, 404 unknown market or outcome (or a market without that feed), 410 delisted (live routes), 429 over a limit (see Retry-After), 502 upstream unavailable, 503 not recording yet"
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 paths:
   /markets:
     get:
       operationId: listMarkets
-      summary: Markets covered, recorded HIP-3 markets, and when recording began
-      responses: { "200": { $ref: "#/components/responses/Ok" }, "4XX": { $ref: "#/components/responses/Problem" }, "5XX": { $ref: "#/components/responses/Problem" } }
+      summary: Every market Stray records, the feeds it records for each and when each feed's record starts
+      parameters:
+        - { name: kind, in: query, schema: { type: string, enum: [perp, spot] } }
+        - { name: status, in: query, schema: { type: string, enum: [recorded, active, paused, delisted, all], default: recorded } }
+      responses: { "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Markets" } } } }, "4XX": { $ref: "#/components/responses/Problem" }, "5XX": { $ref: "#/components/responses/Problem" } }
+  /snapshot:
+    get:
+      operationId: getSnapshot
+      summary: The newest recorded minute of every market in one call (metered as one), sorted and filtered
+      parameters:
+        - { name: sort, in: query, schema: { type: string, enum: [oi_usd, vol24, funding, premium, spread_bps, depth_1pct, draw, name], default: oi_usd } }
+        - { name: order, in: query, description: "Markets without the value come last either way.", schema: { type: string, enum: [desc, asc], default: desc } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 1000 } }
+        - { name: dex, in: query, description: '"main" for the main exchange, or a HIP-3 exchange (the part of its names before the colon).', schema: { type: string } }
+        - { name: coins, in: query, description: "Comma-separated market names (any case).", schema: { type: string } }
+        - { name: tier, in: query, schema: { type: string } }
+        - { name: kind, in: query, schema: { type: string } }
+      responses: { "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Snapshot" } } } }, "4XX": { $ref: "#/components/responses/Problem" }, "5XX": { $ref: "#/components/responses/Problem" } }
   /draw:
     get:
       operationId: getDraw
-      summary: The Draw for the whole market (0 calm to 100 stressed), each core market's reading and their weights
+      summary: The Draw for the whole market (0 calm to 100 stressed), its weights, and each market's latest reading
       parameters: [{ $ref: "#/components/parameters/from" }, { $ref: "#/components/parameters/to" }, { name: step, in: query, schema: { type: integer, minimum: 10, maximum: 1440, default: 10 } }]
       responses: { "200": { $ref: "#/components/responses/Ok" }, "4XX": { $ref: "#/components/responses/Problem" }, "5XX": { $ref: "#/components/responses/Problem" } }
   /draw/{coin}:
     get:
       operationId: getDrawForMarket
-      summary: The Draw for one market, with its seven components and their inputs
+      summary: The Draw for one market, with its seven components and their inputs (published after 7 days of record)
       parameters: [{ $ref: "#/components/parameters/coin" }, { $ref: "#/components/parameters/from" }, { $ref: "#/components/parameters/to" }, { name: step, in: query, schema: { type: integer, minimum: 10, maximum: 1440, default: 10 } }]
       responses: { "200": { $ref: "#/components/responses/Ok" }, "4XX": { $ref: "#/components/responses/Problem" }, "5XX": { $ref: "#/components/responses/Problem" } }
   /ranges/{coin}:
@@ -110,7 +252,7 @@ paths:
       operationId: getDepth
       summary: USD on each side of the live book within ±0.5%, ±1% and ±2% of mid (every 5 seconds)
       description: source is live, or record when Hyperliquid didn't answer in time and the newest recorded minute is returned (see as_of).
-      parameters: [{ $ref: "#/components/parameters/anyCoin" }]
+      parameters: [{ $ref: "#/components/parameters/coin" }]
       responses:
         "200":
           description: OK
@@ -130,7 +272,7 @@ paths:
     get:
       operationId: getHistory
       summary: Stray's minute-by-minute record (mark, oracle, funding, open interest, depth bands). At most 7 days per call.
-      parameters: [{ $ref: "#/components/parameters/anyCoin" }, { $ref: "#/components/parameters/from" }, { $ref: "#/components/parameters/to" }, { $ref: "#/components/parameters/step" }]
+      parameters: [{ $ref: "#/components/parameters/coin" }, { $ref: "#/components/parameters/from" }, { $ref: "#/components/parameters/to" }, { $ref: "#/components/parameters/step" }]
       responses: { "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Series" } } } }, "4XX": { $ref: "#/components/responses/Problem" }, "5XX": { $ref: "#/components/responses/Problem" } }
   /stream/{coin}:
     get:
@@ -197,19 +339,21 @@ paths:
   /correlation:
     get:
       operationId: getCorrelation
-      summary: Correlation of daily returns between the core markets
-      parameters: [{ name: window, in: query, schema: { type: integer, enum: [30, 90, 180], default: 30 } }]
+      summary: Correlation of daily returns (BTC, ETH, HYPE, SOL, XRP, DOGE, BNB and SUI by default)
+      parameters:
+        - { name: window, in: query, schema: { type: integer, enum: [30, 90, 180], default: 30 } }
+        - { name: coins, in: query, description: "2 to 20 comma-separated market names.", schema: { type: string } }
       responses: { "200": { $ref: "#/components/responses/Ok" }, "4XX": { $ref: "#/components/responses/Problem" }, "5XX": { $ref: "#/components/responses/Problem" } }
   /whales/{coin}:
     get:
       operationId: getWhales
-      summary: Totals of the top 1,500 Hyperliquid accounts' positions (long, short, net, leverage, HLP). Up to 31 days.
+      summary: Totals of the top 1,500 Hyperliquid accounts' positions (long, short, net, leverage, HLP). Main-exchange markets with at least 5 of those accounts. Up to 31 days.
       parameters: [{ $ref: "#/components/parameters/coin" }, { $ref: "#/components/parameters/from" }, { $ref: "#/components/parameters/to" }, { name: step, in: query, schema: { type: integer, minimum: 10, maximum: 1440, default: 60 } }]
       responses: { "200": { $ref: "#/components/responses/Ok" }, "4XX": { $ref: "#/components/responses/Problem" }, "5XX": { $ref: "#/components/responses/Problem" } }
   /liqmap/{coin}:
     get:
       operationId: getLiquidationMap
-      summary: Where those positions get liquidated, by distance from the mark
+      summary: Where those positions get liquidated, by distance from the mark (main-exchange markets)
       parameters: [{ $ref: "#/components/parameters/coin" }]
       responses: { "200": { $ref: "#/components/responses/Ok" }, "4XX": { $ref: "#/components/responses/Problem" }, "5XX": { $ref: "#/components/responses/Problem" } }
   /implied/{coin}:
@@ -224,3 +368,71 @@ paths:
       summary: HYPE perp against HYPE/USDC spot in basis points, with funding, supply and spot volume. Up to 31 days.
       parameters: [{ $ref: "#/components/parameters/from" }, { $ref: "#/components/parameters/to" }, { $ref: "#/components/parameters/step" }]
       responses: { "200": { $ref: "#/components/responses/Ok" }, "4XX": { $ref: "#/components/responses/Problem" }, "5XX": { $ref: "#/components/responses/Problem" } }
+  /outcomes:
+    get:
+      operationId: listOutcomes
+      summary: Hyperliquid's outcome markets (HIP-4) open now, with each one's spec, the market's price (mid) and spread
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, properties: { t: { type: integer }, outcomes: { type: array, items: { $ref: "#/components/schemas/Outcome" } } } }
+        "4XX": { $ref: "#/components/responses/Problem" }
+        "5XX": { $ref: "#/components/responses/Problem" }
+  /outcomes/{id}:
+    get:
+      operationId: getOutcome
+      summary: One outcome by id, open or settled, with its settlement and when Stray's record of it starts
+      parameters: [{ $ref: "#/components/parameters/outcome" }]
+      responses: { "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/OutcomeDetail" } } } }, "4XX": { $ref: "#/components/responses/Problem" }, "5XX": { $ref: "#/components/responses/Problem" } }
+  /outcomes/{id}/book:
+    get:
+      operationId: getOutcomeBook
+      summary: An outcome's recorded book, minute by minute (each side's mid, spread, USDC within 1, 2 and 5 cents). At most 7 days per call.
+      parameters: [{ $ref: "#/components/parameters/outcome" }, { $ref: "#/components/parameters/from" }, { $ref: "#/components/parameters/to" }, { $ref: "#/components/parameters/step" }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, properties: { outcome: { type: integer }, step_min: { type: integer }, recording_since: { type: [string, "null"] }, rows: { type: array, items: { $ref: "#/components/schemas/OutcomeBookRow" } } } }
+        "4XX": { $ref: "#/components/responses/Problem" }
+        "5XX": { $ref: "#/components/responses/Problem" }
+  /settlements:
+    get:
+      operationId: listSettlements
+      summary: Stray's copy of every outcome settlement back to the first outcome, in order of id, a page at a time
+      description: An independent copy; Hyperliquid's API holds these too. Pass the response's next as after for the next page; next is null at the end.
+      parameters:
+        - { name: after, in: query, description: "Only outcomes with ids after this one.", schema: { type: integer, minimum: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500 } }
+        - { name: venue, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, properties: { settlements: { type: array, items: { $ref: "#/components/schemas/Settlement" } }, next: { type: [integer, "null"] } } }
+        "4XX": { $ref: "#/components/responses/Problem" }
+        "5XX": { $ref: "#/components/responses/Problem" }
+  /outcome-venues:
+    get:
+      operationId: getOutcomeVenues
+      summary: Activity on the outcome markets by venue and UTC day (face, cash and yes-side volume, prints, outcomes traded and settled)
+      description: Volume counts every print, including a venue's own trading. The response carries each volume's definition.
+      parameters: [{ name: days, in: query, schema: { type: integer, minimum: 1 } }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  t: { type: integer }
+                  days: { type: integer }
+                  venues: { type: array, items: { type: object, properties: { venue: { type: string }, days: { type: array, items: { $ref: "#/components/schemas/VenueDay" } } } } }
+                  definitions: { type: object, additionalProperties: { type: string } }
+        "4XX": { $ref: "#/components/responses/Problem" }
+        "5XX": { $ref: "#/components/responses/Problem" }

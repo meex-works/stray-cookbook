@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/stray-mcp"><img src="https://img.shields.io/npm/v/stray-mcp?color=b8781f&labelColor=1b1712&label=stray-mcp" alt="stray-mcp on npm"></a>
-  <a href="mcp/"><img src="https://img.shields.io/badge/MCP-23_read--only_tools-b8781f?labelColor=1b1712" alt="23 read-only MCP tools"></a>
+  <a href="mcp/"><img src="https://img.shields.io/badge/MCP-28_read--only_tools-b8781f?labelColor=1b1712" alt="28 read-only MCP tools"></a>
   <a href="openapi.yaml"><img src="https://img.shields.io/badge/OpenAPI-3.1-b8781f?labelColor=1b1712" alt="OpenAPI 3.1"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b8781f?labelColor=1b1712" alt="MIT license"></a>
   <a href="https://stray.fi/docs"><img src="https://img.shields.io/badge/docs-stray.fi%2Fdocs-b8781f?labelColor=1b1712" alt="Docs"></a>
@@ -21,22 +21,23 @@
 
 # Stray cookbook
 
-Code for building on the [Stray API](https://stray.fi/docs): a record of Hyperliquid perp markets (order-book depth,
-funding, open interest, trade flow, whale positioning, liquidation levels and The Draw) with the same markets on
-Binance, Bybit and OKX beside it.
+Code for building on the [Stray API](https://stray.fi/docs): a record of Hyperliquid perp markets, on the main
+exchange and the builder-deployed (HIP-3) exchanges (order-book depth, funding, open interest, trade flow, whale
+positioning, liquidation levels and The Draw), with the same markets on Binance, Bybit and OKX beside it where they
+list them, plus market data from Hyperliquid's outcome markets (HIP-4): their prices and a copy of every settlement.
 
 | Folder | What's in it |
 |---|---|
-| [`mcp/`](mcp/) | An MCP server: the whole API as 23 read-only tools for Claude, Cursor or any MCP client |
+| [`mcp/`](mcp/) | An MCP server: the whole API as 28 read-only tools for Claude, Cursor or any MCP client |
 | [`quickstart/`](quickstart/) | First calls in curl, Python and TypeScript, no dependencies |
-| [`examples/`](examples/) | Four worked examples in Python (standard library only) |
+| [`examples/`](examples/) | Six worked examples in Python (standard library only) |
 | [`openapi.yaml`](openapi.yaml) | The API as an OpenAPI 3.1 spec, for codegen and API clients |
 
 ## Get a key
 
 Sign in at [stray.fi/console](https://stray.fi/console) with an Ethereum wallet and make a key. Builder is
 $29 a month for 100,000 calls (60 a minute); Pro is $149 for 2,000,000 calls (600 a minute) and the live stream.
-**Until 31 December 2026, an account that hasn't had a plan can start 30 days of Builder free.**
+Plans are on [stray.fi/pricing](https://stray.fi/pricing).
 
 ```sh
 export STRAY_API_KEY=stray_...
@@ -63,6 +64,8 @@ The MCP server gives a model the record as tools, so you can ask in plain words:
 - "Where are the big liquidation levels on ETH, and how far from the mark?"
 - "Is the funding gap between Hyperliquid and Binance real?"
 - "What did BTC's book do between 13:00 and 15:00 UTC on 25 November?"
+- "Which markets have the highest funding right now?"
+- "Which outcome markets on BTC are open, and at what price?"
 
 It's on npm as [`stray-mcp`](https://www.npmjs.com/package/stray-mcp) (Node 20 or later).
 
@@ -107,7 +110,13 @@ python3 01-is-the-book-thin.py BTC ETH HYPE        # depth now vs this hour's no
 python3 02-funding-regime.py HYPE                  # funding on three venues, and what followed days like today
 python3 03-size-against-depth.py BTC 5000000 buy   # how far from mid an order reaches, on four venues
 python3 04-draw-watch.py                           # print when the market changes band
+python3 05-every-market.py                         # every market in one call: the five tensest by the Draw
+python3 06-outcome-settlements.py                  # outcome-market settlements on one venue for one day
 ```
+
+Markets go by their Hyperliquid names (`BTC`, `kPEPE`, `xyz:NVDA`), in any case. To try the examples without a key,
+run the offline suite's fake API (`node mcp/fake-api.mjs`, made-up numbers) and point them at it:
+`STRAY_BASE_URL=http://127.0.0.1:8787/v1 STRAY_API_KEY=test-key python3 05-every-market.py`.
 
 [`examples/stray.py`](examples/stray.py) is the small client they share: one `get()` that retries once on a 429 or
 502, plus helpers for rows and timestamps.
@@ -120,6 +129,9 @@ python3 04-draw-watch.py                           # print when the market chang
 - Every response carries `X-Quota-Remaining` and `X-RateLimit-Remaining`.
 - Long series are paged by `from` and `to` (Unix milliseconds); each endpoint's span limit is in the
   [docs](https://stray.fi/docs).
+- Unknown market names answer 404 with "See /v1/markets"; `/v1/markets` lists every market and when its record starts.
+- On an outcome market, a mid is the market's price for the first side (0 to 1 in the quote token), not a probability
+  Stray assigns.
 - Stray describes the past and the present. Nothing in the API or this repo is a forecast or financial advice.
 
 ## License

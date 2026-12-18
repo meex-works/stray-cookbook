@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Stray MCP server: the Stray API (https://stray.fi/docs) as read-only tools for Claude, Cursor or any MCP client.
 // Runs over stdio. Needs STRAY_API_KEY (a key from https://stray.fi/console). Most tools make one API call; the composed
-// tools (stray_book_check, stray_unusual, stray_brief) say in their description how many they make, and report it.
+// tools (stray_book_check, stray_unusual, stray_brief) and stray_outcome with its book say in their description how many
+// they make, and report it.
 import { readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -13,16 +14,16 @@ if (!/^https:\/\/|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(BASE + "/"))
 const KEY = process.env.STRAY_API_KEY;
 const KEY_BAD = KEY && /[\s\x00-\x1f\x7f]/.test(KEY);
 const scrub = (msg) => (KEY ? String(msg).split(KEY).join("[key]") : String(msg));
-const CORE = ["BTC", "ETH", "HYPE", "SOL", "XRP", "DOGE", "BNB", "SUI"];
 const HOUR = 3600e3;
 const MAX_ROWS = 200;
 const BANDS = ["0.5%", "1%", "2%"];
 const LIQ_SAMPLE = "the top 1,500 Hyperliquid accounts by account value; not every position";
 
-// One API client per tool call, so a composed tool can report how many calls it made. Slow-moving reads (the hour
-// profile, crowding, the liquidation map, the Draw) are cached for 60 s across calls; a cache hit costs no quota.
+// One API client per tool call, so a composed tool can report how many calls it made. Slow-moving reads (the market
+// list, the hour profile, crowding, the liquidation map, the Draw) are cached for 60 s across calls; a cache hit costs
+// no quota.
 const CACHE = new Map();
-const CACHED = /^\/(profile|crowding|liqmap|draw)(\/|$)/;
+const CACHED = /^\/(markets|profile|crowding|liqmap|draw)(\/|$)/;
 function client() {
   const api = { calls: 0 };
   api.get = async (path, params = {}) => {
@@ -40,7 +41,9 @@ function client() {
     if (res.ok && (body === null || typeof body !== "object")) throw new Error("The Stray API answered with something that isn't JSON (a proxy or captive portal?). Nothing was read.");
     if (!res.ok) {
       const wait = res.headers.get("retry-after");
-      throw new Error(`Stray API ${res.status}: ${body?.error || res.statusText}${wait ? ` Retry after ${wait} s.` : ""}`);
+      // the API names markets as Hyperliquid does and says "See /v1/markets" for one it doesn't know or doesn't record a feed for
+      const hint = /\/v1\/markets/.test(body?.error ?? "") ? " stray_markets lists every market and what Stray records for each." : "";
+      throw new Error(`Stray API ${res.status}: ${body?.error || res.statusText}${hint}${wait ? ` Retry after ${wait} s.` : ""}`);
     }
     if (CACHED.test(path)) {
       for (const [k, v] of CACHE) if (Date.now() - v.at >= 60e3) CACHE.delete(k);   // keep only what can still be served
@@ -89,16 +92,17 @@ function span(hours, end) {
 const windowOf = (sp) => ({ from: iso(sp.from), to: iso(sp.to) });
 function checkEmpty(out, sp) {
   if (out.rows_total) return out;
-  const since = Date.parse(out.recording_since ?? "");
+  const since = typeof out.recording_since === "number" ? out.recording_since : Date.parse(out.recording_since ?? "");
   if (Number.isFinite(since) && sp.to < since) throw new Error(`That window ends before Stray's record of it starts (${out.recording_since}).`);
   return { ...out, rows_note: "No rows in this window." };
 }
 
-const coreCoin = z.enum(CORE).describe("A core market: " + CORE.join(", "));
-// Market names only: letters and digits, optionally "dex:NAME". Anything path-shaped never reaches the URL.
-const anyCoin = z.string().regex(/^([A-Za-z0-9]{1,20}|[A-Za-z0-9]{1,12}:[A-Za-z0-9]{1,20})$/, "a market name like BTC or xyz:NVDA")
-  .describe('A core market (e.g. "BTC") or a HIP-3 market by its full name (e.g. "xyz:NVDA"; see stray_markets)');
-const market = (c) => (c.includes(":") ? c.replace(/^[^:]+/, (d) => d.toLowerCase()) : CORE.includes(c.toUpperCase()) ? c.toUpperCase() : c);
+// Market names as Hyperliquid writes them: letters and digits, or "dex:NAME" for a builder-deployed (HIP-3) market. Any
+// case; the API looks the name up and answers with the exact one, or says it doesn't know it. Anything path-shaped
+// never reaches the URL.
+const anyCoin = z.string().regex(/^([A-Za-z0-9]{1,20}|[A-Za-z0-9]{1,12}:[A-Za-z0-9]{1,20})$/, "a market name like BTC, kPEPE or xyz:NVDA (see stray_markets)")
+  .describe('A market by its Hyperliquid name: "BTC", "kPEPE", "2Z", or "xyz:NVDA" for a builder-deployed (HIP-3) market. See stray_markets.');
+const isHip3 = (c) => c.includes(":");
 const hours = (def, max) => z.number().min(0.2).max(max).default(def).describe(`How many hours back, up to ${max}. Default ${def}.`);
 const step = (def) => z.number().int().min(1).max(1440).default(def).describe(`Minutes between rows. Default ${def}.`);
 
@@ -106,17 +110,23 @@ const server = new McpServer(
   { name: "stray", version: VERSION },
   {
     instructions:
-      "Stray records Hyperliquid perp markets: order-book depth, funding, open interest, flow, whale positioning and liquidation levels, " +
-      "plus the same markets on Binance, Bybit and OKX. Core markets: " + CORE.join(", ") + ". " +
+      "Stray records Hyperliquid's perp markets, on the main exchange and the builder-deployed (HIP-3) exchanges: order-book depth, " +
+      "funding, open interest, flow, the largest accounts' positions and liquidation levels, plus the same markets on Binance, Bybit and OKX " +
+      "where they list them. It also records market data from Hyperliquid's outcome markets (HIP-4): their prices and settlements. " +
+      "Markets go by their Hyperliquid names (BTC, kPEPE, xyz:NVDA); stray_markets lists them, what Stray records for each and since when. " +
       "Where to start: 'how crowded is the exit', 'can the book take $X' or 'is the book thin' → stray_book_check; " +
       "'is this move unusual' → stray_unusual; 'what is stretched' → stray_brief, then stray_draw with a coin; " +
+      "a question across every market (most open interest, highest funding, widest spread) → stray_snapshot; " +
       "'are positions being opened or closed' → stray_oi_change; 'is the funding gap between venues real' → stray_funding_venues; " +
-      "'what happened during that move' → stray_history, stray_flow or stray_liquidity with `end`. " +
+      "'what happened during that move' → stray_history, stray_flow or stray_liquidity with `end`; " +
+      "outcome markets → stray_outcomes, stray_outcome, stray_settlements and stray_outcome_venues. " +
       "Every result starts with as_of and source: give the time of every number you quote and what it is compared with. " +
       "Fractions are decimals (-0.1379 = -13.79%); times are UTC; USD values are US dollars. " +
       "Everything describes the past or the present. Nothing here is a forecast or advice: if asked what a price will do, " +
       "say Stray records what markets have done and give the current readings. Report readings and their comparisons; don't argue what they " +
       "imply for price, which way a squeeze or flush would go, or what would have to change for one. " +
+      "On an outcome market, the mid is the market's price, not a probability Stray assigns: call it the market's price, and say nothing " +
+      "about how an outcome will settle. " +
       "Most tools cost one call from the user's monthly quota; the composed tools say how many they make.",
   },
 );
@@ -146,16 +156,35 @@ function tool(name, title, description, inputSchema, source, run) {
 
 // ── single-endpoint tools ───────────────────────────────────────────────────────────────────────────────────────
 
-tool("stray_markets", "Markets", "The markets Stray covers, the HIP-3 (builder-deployed) markets it records, and when recording began.", {},
-  "Stray", (_, api) => api.get("/markets"));
+const MATCH_MAX = 50;
+tool("stray_markets", "Markets", "The markets Stray records, by their Hyperliquid names: main-exchange perps (markets) and builder-deployed " +
+  "HIP-3 perps (hip3, written dex:NAME), with a count. With match (part of a name, e.g. PEPE or xyz:), those markets' full entries: status, " +
+  "which feeds Stray records for each and when each feed's record starts, whether its Draw is published, and open interest. " +
+  "A tool answers for a market once Stray records the feed it reads.",
+  { match: z.string().regex(/^[A-Za-z0-9:]{1,20}$/, "letters, digits or a colon").optional().describe("Part of a market name, any case, e.g. PEPE or xyz:."),
+    status: z.enum(["recorded", "active", "paused", "delisted", "all"]).default("recorded").describe("Which markets: recorded (default), active, paused, delisted or all.") },
+  "Stray's market registry",
+  async ({ match, status }, api) => {
+    const b = await api.get("/markets", status === "recorded" ? {} : { status });
+    if (!Array.isArray(b.list)) return b;                            // an API without the registry: the short list as it is
+    const { list, recording_since: _a, hip3_recording_since: _b, ...rest } = b;   // dates kept for old clients; each market's own are in list
+    if (!match) return { ...rest, list_note: "Each market's feeds and the date its record starts: ask again with match." };
+    const want = match.toLowerCase(), hits = list.filter((m) => String(m.name).toLowerCase().includes(want));
+    const { markets: _m, hip3: _h, ...head } = rest;
+    return { ...head, matched: hits.length, list: hits.slice(0, MATCH_MAX),
+      ...(hits.length > MATCH_MAX ? { list_note: `Showing ${MATCH_MAX} of ${hits.length}. Narrow match.` } : {}) };
+  });
 
+const DRAW_SHOWN = 30;
 tool("stray_draw", "The Draw", "The Draw: how tense a market is against its own history, 0 (calm) to 100 (stressed), with its band " +
-  "(Sheathed, Resting, Hand on hilt, Drawing, Drawn). Without a coin: the whole market, each core market's reading and their weights. " +
+  "(Sheathed, Resting, Hand on hilt, Drawing, Drawn). Without a coin: the whole market, its weights, and each market's reading (the " +
+  `${DRAW_SHOWN} most tense when there are more; stray_brief ranks them all). ` +
   "With a coin: the seven components (vol, thin, crowding, funding, liquidation, positioning, flow) and the inputs behind them. " +
+  "A market's Draw is published after 7 days of record. " +
   "Start here for 'what is stretched on this market'. Components are measured conditions, each ranked against its own history, " +
   "not a call on what comes next. Updated every 10 minutes. With `end`, the reading nearest before that time (as_of says when; keep hours at 24 " +
   "or less for one within 10 minutes); without a coin, the per-market readings are today's only, so they are left out of a past reading.",
-  { coin: coreCoin.optional().describe("A core market. Leave out for the whole market."), hours: hours(24, 24 * 30), end: endArg },
+  { coin: anyCoin.optional().describe("A market by its Hyperliquid name. Leave out for the whole market."), hours: hours(24, 24 * 30), end: endArg },
   "Stray's Draw, computed every 10 minutes from the record",
   async ({ coin, hours: h, end }, api) => {
     const sp = span(h, end);
@@ -163,7 +192,13 @@ tool("stray_draw", "The Draw", "The Draw: how tense a market is against its own 
     const b = await api.get(coin ? `/draw/${coin}` : "/draw", { ...sp, step: st });
     let { history, history_step_min, markets, ...rest } = b;
     const past = end && Date.now() - sp.to > 30 * 60e3;
-    if (!past && markets) rest.markets = markets;
+    if (!past && markets) {
+      const read = Object.entries(markets).filter(([, r]) => r && Number.isFinite(r.draw));
+      if (read.length > DRAW_SHOWN) {
+        rest.markets = Object.fromEntries(read.sort((a, c) => c[1].draw - a[1].draw).slice(0, DRAW_SHOWN));
+        rest.markets_note = `The ${DRAW_SHOWN} most tense of ${read.length} markets with a reading. stray_brief ranks them all.`;
+      } else rest.markets = markets;
+    }
     if (past && !coin) rest.markets_note = "Per-market readings exist for now only; ask stray_draw with each coin and the same end for the past.";
     if (end && Number.isFinite(rest.t) && sp.to - rest.t > 15 * 60e3) rest.reading_note = `The reading is from ${iso(rest.t)}, the first row of the last ${st}-minute step before end.`;
     return { ...rest, window: windowOf(sp), history: series({ fields: ["t", "draw"], rows: history }).rows.map(({ time, draw }) => ({ time, draw })), history_step_min };
@@ -171,19 +206,20 @@ tool("stray_draw", "The Draw", "The Draw: how tense a market is against its own 
 
 tool("stray_ranges", "Past ranges", "How far the market moved over past windows of the same length: percentiles (p10 to p90) of the move, and where the " +
   "latest window sits. Past ranges, not a forecast. For 'is this move unusual' across several windows at once, use stray_unusual.",
-  { coin: coreCoin, window: z.union([1, 3, 7, 14, 30, 60, 90].map((n) => z.literal(n))).default(7).describe("Days: 1, 3, 7, 14, 30, 60 or 90. Default 7.") },
+  { coin: anyCoin, window: z.union([1, 3, 7, 14, 30, 60, 90].map((n) => z.literal(n))).default(7).describe("Days: 1, 3, 7, 14, 30, 60 or 90. Default 7.") },
   "Hyperliquid daily closes", ({ coin, window }, api) => api.get(`/ranges/${coin}`, { window }));
 
 tool("stray_depth", "Order-book depth", "US dollars resting on each side of the live Hyperliquid book within ±0.5%, ±1% and ±2% of mid. Updated every 5 seconds. " +
-  "Answers 'how deep is the book'. For 'is that thin for the hour' or 'can it take $X', use stray_book_check.",
+  "Answers 'how deep is the book'. For 'is that thin for the hour' or 'can it take $X', use stray_book_check; for every market at once, stray_snapshot.",
   { coin: anyCoin },
   (r) => (r.source === "live" ? "Hyperliquid live book" : "Stray's record, last minute (the live book did not answer)"),
-  async ({ coin }, api) => { const b = await api.get(`/depth/${market(coin)}`); return b.source === "live" ? b : { ...b, stale: true }; });
+  async ({ coin }, api) => { const b = await api.get(`/depth/${coin}`); return b.source === "live" ? b : { ...b, stale: true }; });
 
-tool("stray_funding", "Funding", "Funding on Hyperliquid (hourly, since listing), Binance or Bybit (every 8 hours). The summary ranks the latest rate " +
+tool("stray_funding", "Funding", "Funding on Hyperliquid (hourly, since listing), or on Binance or Bybit (every 8 hours) where they list the market. " +
+  "The summary ranks the latest rate " +
   "against all history, gives the annualized rate, who pays whom, what it costs per $10,000 of position per day, the sum over the window, " +
   "and how many hours the rate has kept its sign; recent rows follow. Positive = longs pay shorts.",
-  { coin: coreCoin, venue: z.enum(["hyperliquid", "binance", "bybit"]).default("hyperliquid"), hours: hours(24, 24 * 366), end: endArg },
+  { coin: anyCoin, venue: z.enum(["hyperliquid", "binance", "bybit"]).default("hyperliquid"), hours: hours(24, 24 * 366), end: endArg },
   (r) => `${r.venue === "hyperliquid" || !r.venue ? "Hyperliquid" : r.venue[0].toUpperCase() + r.venue.slice(1)} settled funding`,
   async ({ coin, venue, hours: h, end }, api) => {
     const sp = span(h, end);
@@ -207,14 +243,15 @@ tool("stray_funding", "Funding", "Funding on Hyperliquid (hourly, since listing)
     return { ...checkEmpty(s, sp), venue, window: windowOf(sp), summary };
   });
 
-tool("stray_conditional", "When funding was like today", "Every day since 2023 is put into one of ten bands by its average hourly funding. Returns " +
+tool("stray_conditional", "When funding was like today", "Every day of the market's Hyperliquid funding history (since 2023 for the oldest " +
+  "markets) is put into one of ten bands by its average hourly funding. Returns " +
   "today's band and the spread of moves over the N days that followed past days in that band, beside all days. Past, not a forecast. " +
   "Shows the spread of what followed, beside all days; if the two spreads look alike, say so.",
-  { coin: coreCoin, horizon: z.union([1, 3, 7, 14, 30].map((n) => z.literal(n))).default(7).describe("Days after each past day: 1, 3, 7, 14 or 30. Default 7.") },
+  { coin: anyCoin, horizon: z.union([1, 3, 7, 14, 30].map((n) => z.literal(n))).default(7).describe("Days after each past day: 1, 3, 7, 14 or 30. Default 7.") },
   "Hyperliquid daily funding and closes since 2023", ({ coin, horizon }, api) => api.get(`/conditional/${coin}`, { horizon }));
 
 tool("stray_crowding", "Crowding", "Hyperliquid open interest in USD divided by USD resting within ±1% of mid: dollars of positions per dollar of book. " +
-  "The latest reading's percentile ranks it against the window (default and maximum 7 days).", { coin: coreCoin, hours: hours(168, 168), end: endArg },
+  "The latest reading's percentile ranks it against the window (default and maximum 7 days).", { coin: anyCoin, hours: hours(168, 168), end: endArg },
   "Hyperliquid open interest and live book, from Stray's record",
   async ({ coin, hours: h, end }, api) => {
     const sp = span(h, end);
@@ -226,7 +263,7 @@ tool("stray_crowding", "Crowding", "Hyperliquid open interest in USD divided by 
 tool("stray_profile", "The typical day", "What is usual for each hour of the day (UTC): median depth within ±1% (both sides, USD), spread and " +
   "Hyperliquid volume per 10 minutes, over the last N days. Adds the current hour's row and the three thinnest and deepest hours. " +
   "Use it as the baseline for 'is the book thin right now' and 'when do books thin out'.",
-  { coin: coreCoin, days: z.number().int().min(1).max(30).default(14).describe("Days of record to take medians over, 1 to 30. Default 14.") },
+  { coin: anyCoin, days: z.number().int().min(1).max(30).default(14).describe("Days of record to take medians over, 1 to 30. Default 14.") },
   "Stray's record, medians by UTC hour",
   async ({ coin, days }, api) => {
     const b = await api.get(`/profile/${coin}`, { days });
@@ -238,11 +275,12 @@ tool("stray_profile", "The typical day", "What is usual for each hour of the day
       thinnest_hours: by.slice(0, 3).map(pick), deepest_hours: by.slice(-3).reverse().map(pick) };
   });
 
-tool("stray_venues", "Hyperliquid vs Binance, Bybit, OKX", "The same market on four venues side by side: USD within ±0.05% to ±2% of each venue's mid, " +
+tool("stray_venues", "Hyperliquid vs Binance, Bybit, OKX", "The same market on Hyperliquid, Binance, Bybit and OKX side by side, where those venues " +
+  "list it: USD within ±0.05% to ±2% of each venue's mid, " +
   "spread, funding and open interest, and Hyperliquid's share of the four venues' depth in the tightest bands. Each venue is measured against its " +
   "own mid; null means that venue's book doesn't reach the band (Binance and Bybit often stop near ±0.1% for BTC). Funding here is the venue's " +
   "current rate: per hour on Hyperliquid, per 8 hours elsewhere; stray_funding_venues puts them on one scale.",
-  { coin: coreCoin, hours: hours(1, 168), step: step(10), end: endArg }, "Hyperliquid, Binance, Bybit and OKX books, from Stray's record",
+  { coin: anyCoin, hours: hours(1, 168), step: step(10), end: endArg }, "Hyperliquid, Binance, Bybit and OKX books, from Stray's record",
   async ({ coin, hours: h, step: s, end }, api) => {
     const sp = span(h, end);
     return { ...checkEmpty(series(await api.get(`/venues/${coin}`, { ...sp, step: s }), { keep: 6 }), sp), window: windowOf(sp) };
@@ -250,8 +288,8 @@ tool("stray_venues", "Hyperliquid vs Binance, Bybit, OKX", "The same market on f
 
 tool("stray_flow", "Trade flow", "Hyperliquid volume by aggressor side in USD, number of buys and sells, and the largest trade; liquidations on " +
   "Binance and Bybit by side (liq_long_usd = longs closed). Hyperliquid's own liquidations are not in this data. The summary totals the window: " +
-  "buy share, net USD, the largest trade and its share, and the liquidation totals.",
-  { coin: coreCoin, hours: hours(6, 168), step: step(60), end: endArg },
+  "buy share, net USD, the largest trade and its share, and the liquidation totals. For markets with a flow record (stray_markets shows which).",
+  { coin: anyCoin, hours: hours(6, 168), step: step(60), end: endArg },
   "Hyperliquid trades; Binance and Bybit liquidations",
   async ({ coin, hours: h, step: s, end }, api) => {
     const sp = span(h, end);
@@ -267,13 +305,14 @@ tool("stray_flow", "Trade flow", "Hyperliquid volume by aggressor side in USD, n
   });
 
 tool("stray_positioning", "Binance positioning", "Binance's open interest, share of accounts long, top traders' long share and taker buy/sell volume, " +
-  "every 5 minutes (shown hourly by default).", { coin: coreCoin, hours: hours(24, 24 * 31), step: step(60), end: endArg }, "Binance futures data",
+  "every 5 minutes (shown hourly by default), where Binance lists the market.", { coin: anyCoin, hours: hours(24, 24 * 31), step: step(60), end: endArg }, "Binance futures data",
   async ({ coin, hours: h, step: s, end }, api) => { const sp = span(h, end); return { ...checkEmpty(series(await api.get(`/positioning/${coin}`, sp), { step: s }), sp), window: windowOf(sp) }; });
 
 tool("stray_whales", "Whale positioning", "Open perp positions of the top 1,500 Hyperliquid accounts by account value, totalled per coin: long, short and " +
   "net USD, accounts on each side, size-weighted leverage, and HLP's net position. Totals only; no wallets. The summary gives the long share, " +
-  "net and gross USD now, and how they changed over 1 hour, 24 hours and 7 days where the window covers it (default window 7 days; rows show the newest 24).",
-  { coin: coreCoin, hours: hours(168, 24 * 31), step: step(60), end: endArg }, "Hyperliquid's largest accounts, from Stray's 10-minute sweep",
+  "net and gross USD now, and how they changed over 1 hour, 24 hours and 7 days where the window covers it (default window 7 days; rows show the newest 24). " +
+  "Main-exchange markets where at least 5 of these accounts hold a position.",
+  { coin: anyCoin, hours: hours(168, 24 * 31), step: step(60), end: endArg }, "Hyperliquid's largest accounts, from Stray's 10-minute sweep",
   async ({ coin, hours: h, step: s, end }, api) => {
     const sp = span(h, end);
     const out = checkEmpty(series(await api.get(`/whales/${coin}`, { ...sp, step: Math.max(10, s) }), { keep: 24 }), sp);
@@ -293,8 +332,8 @@ tool("stray_whales", "Whale positioning", "Open perp positions of the top 1,500 
 
 tool("stray_liqmap", "Liquidation map", "Where the top Hyperliquid accounts' positions get liquidated, by distance from the mark, in USD of position value, " +
   "grouped 0-2%, 2-5%, 5-10%, 10-20% and 20-50% below and above, with the price at each edge. A sample of the largest accounts, not every position. " +
-  "For these levels next to the resting book, use stray_book_check.",
-  { coin: coreCoin, detail: z.boolean().default(false).describe("Also return the 0.5% bands from -50% to +50%.") },
+  "Main-exchange markets where at least 5 of these accounts hold a position. For these levels next to the resting book, use stray_book_check.",
+  { coin: anyCoin, detail: z.boolean().default(false).describe("Also return the 0.5% bands from -50% to +50%.") },
   "Hyperliquid's largest accounts, from Stray's 10-minute sweep",
   async ({ coin, detail }, api) => {
     const { map, ...b } = await api.get(`/liqmap/${coin}`);
@@ -312,17 +351,40 @@ tool("stray_basis", "HYPE spot-perp basis", "HYPE's perp mark against HYPE/USDC 
   "funding, circulating supply and spot volume.", { hours: hours(24, 24 * 31), step: step(60), end: endArg }, "Hyperliquid perp and spot, from Stray's record",
   async ({ hours: h, step: s, end }, api) => { const sp = span(h, end); return { ...checkEmpty(series(await api.get("/basis/HYPE", { ...sp, step: s })), sp), window: windowOf(sp) }; });
 
-tool("stray_correlation", "Correlation", "Correlation of daily returns between the core markets over 30, 90 or 180 days, as a matrix in the order of coins.",
-  { window: z.union([30, 90, 180].map((n) => z.literal(n))).default(30) }, "Hyperliquid daily closes", ({ window }, api) => api.get("/correlation", { window }));
+tool("stray_correlation", "Correlation", "Correlation of daily returns over 30, 90 or 180 days, as a matrix in the order of coins: BTC, ETH, HYPE, " +
+  "SOL, XRP, DOGE, BNB and SUI by default, or 2 to 20 markets you name.",
+  { window: z.union([30, 90, 180].map((n) => z.literal(n))).default(30),
+    coins: z.array(anyCoin).min(2).max(20).optional().describe("2 to 20 markets by their Hyperliquid names. Default BTC, ETH, HYPE, SOL, XRP, DOGE, BNB and SUI.") },
+  "Hyperliquid daily closes", ({ window, coins }, api) => api.get("/correlation", { window, coins: coins?.join(",") }));
 
 tool("stray_liquidity", "Top of book", "Ten-minute medians of the top of the Hyperliquid book: spread in basis points and USD in the top 5 and top 20 levels " +
-  "on each side.", { coin: coreCoin, hours: hours(24, 24 * 366), step: step(60), end: endArg }, "Hyperliquid book, ten-minute medians",
+  "on each side.", { coin: anyCoin, hours: hours(24, 24 * 366), step: step(60), end: endArg }, "Hyperliquid book, ten-minute medians",
   async ({ coin, hours: h, step: s, end }, api) => { const sp = span(h, end); return { ...checkEmpty(series(await api.get(`/liquidity/${coin}`, sp), { step: s }), sp), window: windowOf(sp) }; });
 
 tool("stray_history", "Stray's record", "Stray's own minute-by-minute record of a market: mark, oracle, hourly funding, open interest in coins, and USD " +
-  "resting within ±0.05% to ±2% of mid on each side. With `end`, any past window since recording began.", { coin: anyCoin, hours: hours(24, 168), step: step(60), end: endArg },
+  "resting within ±0.05% to ±2% of mid on each side. With `end`, any past window since Stray began recording that market " +
+  "(each market's own date is in stray_markets).", { coin: anyCoin, hours: hours(24, 168), step: step(60), end: endArg },
   "Stray's minute record of Hyperliquid",
-  async ({ coin, hours: h, step: s, end }, api) => { const sp = span(h, end); return { ...checkEmpty(series(await api.get(`/history/${market(coin)}`, { ...sp, step: s })), sp), window: windowOf(sp) }; });
+  async ({ coin, hours: h, step: s, end }, api) => { const sp = span(h, end); return { ...checkEmpty(series(await api.get(`/history/${coin}`, { ...sp, step: s })), sp), window: windowOf(sp) }; });
+
+tool("stray_snapshot", "Every market, newest minute", "The newest recorded minute of every market Stray records, in one call: mark, mid, oracle, " +
+  "hourly funding, open interest (in coins and USD), 24-hour volume, premium, USD resting within ±0.5%, ±1% and ±2% of mid (null where no " +
+  "saved book reaches the band), spread, and the market's Draw where one is published. Sort by open interest, volume, funding, premium, spread, " +
+  "depth within 1%, the Draw or name; keep the main exchange, one HIP-3 exchange or a list of markets. Answers 'which markets have the most " +
+  "open interest, the highest funding or the widest spread right now'. One API call however many markets it returns. For one market's live book, " +
+  "use stray_depth.",
+  { sort: z.enum(["oi_usd", "vol24", "funding", "premium", "spread_bps", "depth_1pct", "draw", "name"]).default("oi_usd")
+      .describe("oi_usd (default), vol24, funding, premium, spread_bps, depth_1pct (USD within 1%, both sides), draw or name."),
+    order: z.enum(["desc", "asc"]).default("desc").describe("desc (default: largest first) or asc. Markets without the value come last either way."),
+    limit: z.number().int().min(1).max(200).default(25).describe("How many markets to return, 1 to 200. Default 25. One call either way."),
+    dex: z.string().regex(/^[A-Za-z0-9]{1,12}$/, "main, or an exchange name like xyz").optional()
+      .describe('"main" for the main exchange, or a HIP-3 exchange by the part of its names before the colon (e.g. "xyz").'),
+    coins: z.array(anyCoin).min(1).max(50).optional().describe("Only these markets, by their Hyperliquid names.") },
+  "Stray's minute record of Hyperliquid",
+  async ({ sort, order, limit, dex, coins }, api) => {
+    const b = await api.get("/snapshot", { sort, order, limit, dex, coins: coins?.join(",") });
+    return b.stale ? { ...b, stale_note: `This minute is ${b.age_s} s old: Stray's record is behind.` } : b;
+  });
 
 // ── composed tools: the comparison already made ─────────────────────────────────────────────────────────────────
 
@@ -340,31 +402,27 @@ tool("stray_book_check", "Book check: the exit, the size, the hour",
   "±0.5/1/2% of mid; the usual depth for this UTC hour (median over 14 days) and the ratio now/usual; with `usd`, the tightest band whose resting " +
   "orders cover that size on each side (selling meets bids, buying meets asks); dollars of open positions per dollar of book and its 7-day " +
   "percentile; and liquidation levels within 5% of the mark from the largest accounts. Resting orders can be pulled, so this is not a fill price. " +
-  "Makes 4 API calls for a core market; 2 for a HIP-3 market (book and the 7-day record; crowding and liquidations are core-only).",
+  "Makes 4 API calls; 3 for a HIP-3 market (liquidation levels are recorded for main-exchange markets only). An unknown market name costs 1.",
   { coin: anyCoin, usd: z.number().positive().max(1e10).optional().describe("A position size in US dollars to check against the book."),
     side: z.enum(["both", "sell", "buy"]).default("both").describe("Which side of the size to check: sell (into bids), buy (into asks) or both.") },
   "Hyperliquid live book; Stray's record",
   async ({ coin: raw, usd, side }, api) => {
-    const coin = market(raw), core = CORE.includes(coin);
-    const [depth, profile, crowdR, liqR, hist] = await Promise.all([
-      api.get(`/depth/${coin}`),
-      core ? api.get(`/profile/${coin}`, { days: 14 }) : null,
-      core ? api.get(`/crowding/${coin}`, span(168)).then((v) => ({ v }), (e) => ({ e })) : null,   // optional: a miss is reported, not fatal
-      core ? api.get(`/liqmap/${coin}`).then((v) => ({ v }), (e) => ({ e })) : null,
-      core ? null : api.get(`/history/${coin}`, { ...span(168), step: 60 }),
+    const depth = await api.get(`/depth/${raw}`);                   // first, so a name the API doesn't know costs one call, not four
+    const coin = depth.coin ?? raw, opt = (p) => p.then((v) => ({ v }), (e) => ({ e }));   // the rest are optional: a miss is reported, not fatal
+    const [profR, crowdR, liqR] = await Promise.all([
+      opt(api.get(`/profile/${coin}`, { days: 14 })),
+      opt(api.get(`/crowding/${coin}`, span(168))),
+      isHip3(coin) ? null : opt(api.get(`/liqmap/${coin}`)),
     ]);
     const w = depth.usd_within ?? {};
     const now1 = (w["1%"]?.bids ?? NaN) + (w["1%"]?.asks ?? NaN);
     const hour = new Date(Date.parse(depth.as_of) || Date.now()).getUTCHours();
     let usual;
-    if (core) {
-      const row = (profile.hours_utc ?? []).find((r) => r.hour === hour);
+    if (profR.v) {
+      const row = (profR.v.hours_utc ?? []).find((r) => r.hour === hour);
       usual = { hour_utc: hour, median_usd_within_1pct: row?.depth_1pct_usd ?? null, period_days: 14, source: "Stray's record, median by UTC hour" };
-    } else {
-      const rows = series(hist).all.filter((o) => new Date(o.t).getUTCHours() === hour && Number.isFinite(o.bid_1) && Number.isFinite(o.ask_1)).map((o) => o.bid_1 + o.ask_1);
-      usual = { hour_utc: hour, median_usd_within_1pct: median(rows), samples: rows.length, period_days: 7, source: "Stray's record, one reading per hour" };
-    }
-    usual.vs_norm = Number.isFinite(now1) && usual.median_usd_within_1pct ? round(now1 / usual.median_usd_within_1pct, 3) : null;
+      usual.vs_norm = Number.isFinite(now1) && usual.median_usd_within_1pct ? round(now1 / usual.median_usd_within_1pct, 3) : null;
+    } else usual = { hour_utc: hour, error: scrub(profR.e.message) };
     const out = {
       coin, mid: depth.mid,
       book: { as_of: depth.as_of, source: depth.source === "live" ? "Hyperliquid live book" : "Stray's record, last minute", usd_within: w },
@@ -395,26 +453,28 @@ tool("stray_book_check", "Book check: the exit, the size, the hour",
         note: "Levels below the mark are longs' (forced sells into bids); above are shorts' (forced buys into asks). The book is only measured to ±2%.",
       };
     }
-    if (!core) {
-      out.omitted = "Crowding and liquidation levels are recorded for core markets only.";
-    }
+    if (isHip3(coin)) out.omitted = "Liquidation levels are recorded for main-exchange markets only.";
     return { as_of: depth.as_of, ...out };
   });
 
 tool("stray_unusual", "Is this move unusual?",
   "Where the latest move sits among every past window of the same length, for up to three window lengths at once (default 1, 7 and 30 days): " +
   "the move, its percentile, p10 to p90, and whether it is inside the middle 80%. For BTC and ETH, adds implied against realized volatility " +
-  "and implied's percentile since 2021. Makes one API call per window, plus one for BTC or ETH.",
-  { coin: coreCoin, windows: z.array(z.union([1, 3, 7, 14, 30, 60, 90].map((n) => z.literal(n)))).min(1).max(3).default([1, 7, 30])
+  "and implied's percentile since 2021. Makes one API call per window, plus one for BTC or ETH (an unknown market name costs 1).",
+  { coin: anyCoin, windows: z.array(z.union([1, 3, 7, 14, 30, 60, 90].map((n) => z.literal(n)))).min(1).max(3).default([1, 7, 30])
       .describe("Window lengths in days (1, 3, 7, 14, 30, 60 or 90), up to three. Default [1, 7, 30].") },
   "Hyperliquid closes",
-  async ({ coin, windows }, api) => {
+  async ({ coin: raw, windows }, api) => {
     const ws = [...new Set(windows)];
     const settle = (p) => p.then((v) => ({ v }), (e) => ({ e }));             // one failed read doesn't sink the others
-    const [got, impliedR] = await Promise.all([
-      Promise.all(ws.map((window) => settle(api.get(`/ranges/${coin}`, { window })))),
-      coin === "BTC" || coin === "ETH" ? settle(api.get(`/implied/${coin}`)) : null,
+    const first = await settle(api.get(`/ranges/${raw}`, { window: ws[0] }));   // first, so a name the API doesn't know costs one call
+    if (first.e && /^Stray API 404\b/.test(first.e.message)) throw first.e;
+    const coin = first.v?.coin ?? raw, vol = /^(BTC|ETH)$/i.test(coin) ? coin.toUpperCase() : null;
+    const [rest, impliedR] = await Promise.all([
+      Promise.all(ws.slice(1).map((window) => settle(api.get(`/ranges/${coin}`, { window })))),
+      vol ? settle(api.get(`/implied/${vol}`)) : null,
     ]);
+    const got = [first, ...rest];
     if (got.every((g) => g.e)) throw got[0].e;
     const ranges = got.filter((g) => g.v).map((g) => g.v), implied = impliedR?.v;
     const out = {
@@ -437,11 +497,11 @@ tool("stray_unusual", "Is this move unusual?",
 tool("stray_oi_change", "Open interest and price changes",
   "Answers 'are positions being opened or closed into this move': the change in mark price and in open interest (in coins, so price moves " +
   "don't count as new positions) over 1 hour, 4 hours, 24 hours and 7 days, from Stray's minute record, plus the latest hourly funding. " +
-  "Changes are fractions (0.012 = 1.2%). Works for core and HIP-3 markets.",
+  "Changes are fractions (0.012 = 1.2%). Works for main-exchange and HIP-3 markets.",
   { coin: anyCoin, end: endArg }, "Stray's minute record of Hyperliquid",
   async ({ coin: raw, end }, api) => {
-    const coin = market(raw), sp = span(168, end);
-    const rows = series(await api.get(`/history/${coin}`, { ...sp, step: 60 })).all.filter((o) => Number.isFinite(o.mark) && Number.isFinite(o.oi));
+    const sp = span(168, end), b = await api.get(`/history/${raw}`, { ...sp, step: 60 }), coin = b.coin ?? raw;
+    const rows = series(b).all.filter((o) => Number.isFinite(o.mark) && Number.isFinite(o.oi));
     if (!rows.length) throw new Error("No record for that market in that window.");
     const last = rows[rows.length - 1];
     const back = (hrs) => {
@@ -458,8 +518,9 @@ tool("stray_oi_change", "Open interest and price changes",
 tool("stray_funding_venues", "Funding across venues",
   "Answers 'is the funding gap between Hyperliquid and the other venues real': each venue's current rate as an hourly equivalent and annualized " +
   "(Hyperliquid settles hourly; Binance, Bybit and OKX every 8 hours, divided by 8 here), each venue's gap to Hyperliquid, and how many hours " +
-  "that gap has kept its sign in the window; plus the next funding rates Hyperliquid publishes for Binance and Bybit. Positive = longs pay shorts.",
-  { coin: coreCoin, hours: hours(24, 168), end: endArg }, "Hyperliquid, Binance, Bybit and OKX funding, from Stray's record",
+  "that gap has kept its sign in the window; plus the next funding rates Hyperliquid publishes for Binance and Bybit. Positive = longs pay shorts. " +
+  "For markets that Binance, Bybit or OKX also list.",
+  { coin: anyCoin, hours: hours(24, 168), end: endArg }, "Hyperliquid, Binance, Bybit and OKX funding, from Stray's record",
   async ({ coin, hours: h, end }, api) => {
     const sp = span(h, end);
     const rows = series(await api.get(`/venues/${coin}`, { ...sp, step: 60 })).all;
@@ -488,26 +549,142 @@ tool("stray_funding_venues", "Funding across venues",
     return { as_of: iso(last.t), coin, window: windowOf(sp), venues, next_funding_published_by_hyperliquid: next };
   });
 
+const STALE_DRAW = 30 * 60e3;
 tool("stray_brief", "The market in one read",
-  "The whole market's Draw and band, its change over 24 hours, all eight core markets ranked by their Draw, and for the top one to three the seven " +
-  "components with their inputs. Answers 'what is stretched right now' across markets. Makes 1 API call plus one per market in `top` (default 2).",
-  { top: z.number().int().min(1).max(3).default(2).describe("How many of the most tense markets to break down, 1 to 3. Default 2.") },
+  "The whole market's Draw and band, its change over 24 hours, every market with a published Draw ranked by it (the most tense listed), and for " +
+  "the top one to three the seven components with their inputs. Answers 'what is stretched right now' across markets. Makes 2 API calls " +
+  "(the whole market's Draw, and the snapshot of every market for the ranking) plus one per market in `top` (default 2).",
+  { top: z.number().int().min(1).max(3).default(2).describe("How many of the most tense markets to break down, 1 to 3. Default 2."),
+    show: z.number().int().min(1).max(50).default(10).describe("How many ranked markets to list, 1 to 50. Default 10.") },
   "Stray's Draw, computed every 10 minutes from the record",
-  async ({ top }, api) => {
-    const m = await api.get("/draw", { ...span(24), step: 60 });
-    const entries = Object.entries(m.markets ?? {});
-    const ranked = entries.filter(([, r]) => r && Number.isFinite(r.draw)).map(([coin, r]) => ({ coin, draw: r.draw, band: r.band, weight: m.weights?.[coin] ?? null }))
-      .sort((a, b) => b.draw - a.draw);
-    const missing = entries.filter(([, r]) => !r || !Number.isFinite(r.draw)).map(([coin]) => coin);
-    const parts = await Promise.all(ranked.slice(0, top).map((r) => api.get(`/draw/${r.coin}`, { ...span(1), step: 60 })));
+  async ({ top, show }, api) => {
+    const settle = (p) => p.then((v) => ({ v }), (e) => ({ e }));
+    const [m, snapR] = await Promise.all([api.get("/draw", { ...span(24), step: 60 }), settle(api.get("/snapshot", { sort: "draw" }))]);
+    let readings, without = null, ranking_note;
+    const stale = [];
+    if (Array.isArray(snapR.v?.markets)) {                         // every market's newest published reading, from one call
+      const at = Number.isFinite(snapR.v.t) ? snapR.v.t : Date.now();
+      readings = []; without = 0;
+      for (const x of snapR.v.markets) {
+        const d = x.draw;
+        if (!d || !Number.isFinite(d.draw)) { without++; continue; }
+        if (Number.isFinite(d.t) && at - d.t > STALE_DRAW) { stale.push(x.coin); continue; }
+        readings.push({ coin: x.coin, draw: d.draw, band: d.band, as_of: iso(d.t) });
+      }
+    } else {                                                       // no snapshot: rank the markets the whole market's Draw lists
+      readings = Object.entries(m.markets ?? {}).filter(([, r]) => r && Number.isFinite(r.draw)).map(([coin, r]) => ({ coin, draw: r.draw, band: r.band }));
+      ranking_note = `The snapshot didn't answer (${scrub(snapR.e?.message ?? "no market list")}), so this ranks only the markets in the whole market's Draw.`;
+    }
+    readings.sort((a, b) => b.draw - a.draw);
+    for (const r of readings) if (Number.isFinite(m.weights?.[r.coin])) r.weight_in_market = m.weights[r.coin];
+    const parts = await Promise.all(readings.slice(0, top).map((r) => settle(api.get(`/draw/${r.coin}`, { ...span(1), step: 60 }))));
     const first = m.history?.[0]?.[1], latest = m.draw;
     return {
       as_of: iso(m.t), market: { draw: m.draw, band: m.band, draw_24h_ago: first ?? null, change_24h: Number.isFinite(first) ? round(latest - first, 1) : null },
-      ranked, ...(missing.length ? { missing, missing_note: "No Draw reading in the last 30 minutes for these." } : {}),
-      breakdown: parts.map((p) => ({ coin: p.coin, draw: p.draw, band: p.band, components: p.components, inputs: p.inputs, as_of: iso(p.t) })),
+      ranked: readings.slice(0, show), ranked_of: readings.length,
+      ...(readings.length > show ? { ranked_note: `The ${show} most tense of ${readings.length} markets with a reading.` } : {}),
+      ...(without !== null ? { without_reading: without, without_reading_note: "Markets with no published Draw yet: a market's Draw is published after 7 days of record." } : {}),
+      ...(stale.length ? { stale_readings: stale.slice(0, 20), stale_count: stale.length, stale_note: "Readings over 30 minutes older than the snapshot, left out of the ranking." } : {}),
+      ...(ranking_note ? { ranking_note } : {}),
+      breakdown: parts.map((p, i) => (p.v ? { coin: p.v.coin, draw: p.v.draw, band: p.v.band, components: p.v.components, inputs: p.v.inputs, as_of: iso(p.v.t) }
+        : { coin: readings[i].coin, error: scrub(p.e.message) })),
       bands: m.bands, method: m.method,
     };
   });
+
+// ── outcome markets (HIP-4): market data only ───────────────────────────────────────────────────────────────────
+
+const PRICE_NOTE = "mid is the market's price for the first side (sides[0]), 0 to 1 in the quote token; spread_c is in cents. " +
+  "These are prices on Hyperliquid's market, not a probability Stray assigns.";
+const SETTLE_NOTE = "settleFraction is what each contract of the first side (sides[0]) paid at settlement, 0 to 1 in the quote token; " +
+  "each contract of the second side paid 1 minus that.";
+const outcomeId = z.number().int().min(0).max(1e9).describe("The outcome's id, a whole number (from stray_outcomes or stray_settlements).");
+const venueArg = z.string().regex(/^[A-Za-z0-9]{1,12}$/, "a venue's short name").describe("A venue's short name, as stray_outcomes shows it.");
+// expiry as the API gives it: Unix ms, an ISO time, or a template's YYYYMMDD-HHMM (UTC)
+const toMs = (x) => (typeof x === "number" ? x : typeof x !== "string" ? NaN
+  : /^\d{8}-\d{4}$/.test(x) ? Date.UTC(+x.slice(0, 4), +x.slice(4, 6) - 1, +x.slice(6, 8), +x.slice(9, 11), +x.slice(11, 13)) : Date.parse(x));
+const timed = (o) => ({ ...o, ...(typeof o.expiry === "number" ? { expiry_time: iso(o.expiry) } : {}), ...(Number.isFinite(o.book_t) ? { book_time: iso(o.book_t) } : {}) });
+
+tool("stray_outcomes", "Outcome markets open now",
+  "Hyperliquid's outcome markets (HIP-4) open now, from Stray's minute record: each outcome's id, name, venue (the deployer that lists it), " +
+  "side names, quote token, expiry and template fields, with the market's price (mid, the first side's price, 0 to 1 in the quote token) and the " +
+  "spread in cents. Market data only: a mid is the market's price, not a probability Stray assigns. Filter by venue or by words in the name or " +
+  "fields; soonest expiry first. One API call.",
+  { venue: venueArg.optional(),
+    match: z.string().min(1).max(40).optional().describe("Words to look for in the outcome's name or template fields, e.g. BTC."),
+    limit: z.number().int().min(1).max(200).default(50).describe("How many to return, 1 to 200. Default 50.") },
+  "Hyperliquid's outcome markets (HIP-4), from Stray's minute record",
+  async ({ venue, match, limit }, api) => {
+    const b = await api.get("/outcomes");
+    const all = Array.isArray(b.outcomes) ? b.outcomes : [];
+    const words = (match ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+    const hits = all.filter((o) => (!venue || String(o.venue ?? "").toLowerCase() === venue.toLowerCase())
+      && words.every((w) => `${o.name ?? ""} ${JSON.stringify(o.fields ?? {})}`.toLowerCase().includes(w)));
+    const by = (o) => { const ms = toMs(o.expiry); return Number.isFinite(ms) ? ms : Infinity; };
+    hits.sort((a, c) => by(a) - by(c) || a.outcome - c.outcome);
+    const venues = {};
+    for (const o of all) { const k = o.venue || "(no venue)"; venues[k] = (venues[k] ?? 0) + 1; }
+    const shown = hits.slice(0, limit).map(timed);
+    return { as_of: iso(b.t) ?? undefined, open: all.length, open_by_venue: venues, matched: hits.length, outcomes: shown,
+      ...(hits.length > shown.length ? { rows_note: `Showing ${shown.length} of ${hits.length}, soonest expiry first. Narrow with venue or match, or raise limit.` } : {}),
+      price_note: PRICE_NOTE };
+  });
+
+tool("stray_outcome", "One outcome market",
+  "One outcome market by id: its name, venue, sides, quote token, expiry and template fields; whether it is open or settled, and the settlement " +
+  "if there is one (settleFraction: what each contract of the first side paid, 0 to 1 in the quote token; the second side paid 1 minus that); " +
+  "and when Stray's record of it starts. With book: its recorded book over a window (at most 7 days a call; a settled outcome's window ends at " +
+  "its settlement unless you set end): each side's mid (mid, mid1), the spread in cents, and USDC resting within 1, 2 and 5 cents of the mid " +
+  "on each side, with the window's first, last, low and high mid. A mid is the market's price, not a probability Stray assigns. " +
+  "1 API call, 2 with book.",
+  { id: outcomeId, book: z.boolean().default(false).describe("Also return the recorded book over a window."),
+    hours: hours(24, 168), step: step(60), end: endArg },
+  "Hyperliquid's outcome markets (HIP-4), from Stray's record",
+  async ({ id, book, hours: h, step: s, end }, api) => {
+    const d = timed(await api.get(`/outcomes/${id}`));
+    if (Number.isFinite(d.settlement?.archived)) d.settlement = { ...d.settlement, archived_time: iso(d.settlement.archived) };
+    const at = iso(d.t) ?? d.book_time;
+    if (!book) return { ...(at ? { as_of: at } : {}), ...d, price_note: PRICE_NOTE, ...(d.settlement ? { settle_note: SETTLE_NOTE } : {}) };
+    const settledAt = d.settlement?.archived;
+    const sp = span(h, end ?? (Number.isFinite(settledAt) && settledAt < Date.now() ? iso(settledAt) : undefined));
+    const b = await api.get(`/outcomes/${id}/book`, { ...sp, step: s });
+    const s0 = series(b);
+    s0.recording_since = b.recording_since ?? d.recording_since;     // so a window before the record says where it starts
+    const rows = checkEmpty(s0, sp);
+    const mids = s0.all.filter((o) => Number.isFinite(o.mid));
+    const pt = (o) => (o ? { time: iso(o.t), mid: o.mid } : null);
+    const low = mids.reduce((a, o) => (!a || o.mid < a.mid ? o : a), null), high = mids.reduce((a, o) => (!a || o.mid > a.mid ? o : a), null);
+    const summary = mids.length ? { first: pt(mids[0]), last: pt(mids.at(-1)), low: pt(low), high: pt(high),
+      spread_c_median: median(mids.map((o) => o.spread_c)) } : null;
+    const { recording_since: _r, ...bookOut } = rows;
+    return { as_of: mids.length ? iso(mids.at(-1).t) : at, outcome: d, window: windowOf(sp), book: { ...bookOut, summary },
+      price_note: PRICE_NOTE, ...(d.settlement ? { settle_note: SETTLE_NOTE } : {}) };
+  });
+
+tool("stray_settlements", "Outcome settlements",
+  "Stray's permanent copy of Hyperliquid's outcome settlements, in order of outcome id, back to the first outcome (May 2026): each settled " +
+  "outcome's id, venue, name, settleFraction (what each contract of the first side paid, 0 to 1 in the quote token; the second side paid 1 minus " +
+  "that), details, when Stray archived it, and its source (Stray's live collector, or the backfill from outcome 0). Filter by venue; page with " +
+  "after (pass the response's next). Hyperliquid's API holds these too: this is an independent copy, not the only record. One API call.",
+  { venue: venueArg.optional(),
+    after: z.number().int().min(0).max(1e9).optional().describe("Only outcomes with ids after this one: the previous page's next."),
+    limit: z.number().int().min(1).max(500).default(50).describe("How many, 1 to 500. Default 50.") },
+  "Stray's settlement archive, a copy of Hyperliquid's outcome settlements",
+  async ({ venue, after, limit }, api) => {
+    const b = await api.get("/settlements", { venue, after, limit });
+    const rows = (b.settlements ?? []).map((x) => ({ ...x, ...(Number.isFinite(x.archived) ? { archived_time: iso(x.archived) } : {}) }));
+    return { as_of: iso(b.t) ?? new Date().toISOString(), ...b, settlements: rows,
+      next_note: b.next == null ? "The end of the archive for this filter." : "More: call again with after set to next.", settle_note: SETTLE_NOTE };
+  });
+
+tool("stray_outcome_venues", "Outcome venues by day",
+  "Activity on Hyperliquid's outcome markets by venue (the deployer that lists them) and UTC day, over the last `days`: face volume (contracts " +
+  "traded, each counted at 1 USDC), cash volume (contracts times the price paid on the side that printed), yes-side volume (prints on the first " +
+  "side only, as some trackers count), prints, outcomes traded and outcomes settled. The response carries each definition. Volume counts every " +
+  "print, including a venue's own trading. One API call.",
+  { days: z.number().int().min(1).max(30).default(7).describe("UTC days back, 1 to 30. Default 7.") },
+  "Stray's record of Hyperliquid's outcome trades and settlements",
+  async ({ days }, api) => { const b = await api.get("/outcome-venues", { days }); return { as_of: iso(b.t) ?? new Date().toISOString(), ...b }; });
 
 // ── prompts: the common questions, ready to ask ─────────────────────────────────────────────────────────────────
 
@@ -516,7 +693,7 @@ const CLOSE = "Report what the record shows, with the time of each number and wh
 function prompt(name, title, description, argsSchema, text) {
   server.registerPrompt(name, { title, description, argsSchema }, (a) => ({ messages: [{ role: "user", content: { type: "text", text: `${text(a)}\n\n${CLOSE}` } }] }));
 }
-const coinArg = z.string().describe('A market, e.g. "BTC" or "xyz:NVDA"');
+const coinArg = z.string().describe('A market by its Hyperliquid name, e.g. "BTC", "kPEPE" or "xyz:NVDA"');
 
 prompt("exit", "How crowded is the exit?", "The book near the price against the usual hour, positions per dollar of book, and liquidation levels nearby.",
   { coin: coinArg, usd: z.string().optional().describe("Optional position size in USD") },
@@ -536,5 +713,12 @@ prompt("replay", "What did the book do?", "A past window from the record: the bo
   { coin: coinArg, from: z.string().describe("Start, ISO 8601 UTC"), to: z.string().describe("End, ISO 8601 UTC") },
   ({ coin, from, to }) => `What did ${coin}'s book do between ${from} and ${to}? Use stray_history, stray_flow and stray_liquidity with end set to ${to}, ` +
     `hours covering the window from ${from}, and step 10 for a window of a few hours.`);
+// The outcome tools are the newest and the easiest to describe wrongly, so one prompt carries the framing with them.
+prompt("outcome", "An outcome market's price", "An outcome market's price and book over the last day, and its settlement if it has settled.",
+  { outcome: z.string().describe("An outcome id, or words from its name or fields (e.g. BTC)") },
+  ({ outcome }) => `Show the outcome market ${outcome} on Hyperliquid. If that is an id, use stray_outcome with it; otherwise find it with stray_outcomes ` +
+    "and match, and ask which one if several fit. Then use stray_outcome with book: true for the last 24 hours: the market's price (mid) now and its " +
+    "first, low and high in the window, the spread in cents, and USDC resting within 1, 2 and 5 cents of the mid, and the settlement if it has " +
+    "settled. Call the mid the market's price, not a probability, and say nothing about how the outcome will settle.");
 
 await server.connect(new StdioServerTransport());
