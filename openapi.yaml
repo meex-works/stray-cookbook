@@ -269,7 +269,8 @@ paths:
   /draw/{coin}:
     get:
       operationId: getDrawForMarket
-      summary: The Draw for one market, with its seven components and their inputs (published after 7 days of record)
+      summary: The Draw for one market, with its seven components and their inputs (published after 7 days of record); or an aggregate by name
+      description: "coin MARKET is the whole market (as /draw). From 2026-12-22T00:00:00Z MARKET covers every main-exchange perp with a published Draw, CORE8 is the first eight's series (MARKET's meaning before then) and HIP3 the builder-deployed perps'. An aggregate answers with weights and markets instead of components."
       parameters: [{ $ref: "#/components/parameters/coin" }, { $ref: "#/components/parameters/from" }, { $ref: "#/components/parameters/to" }, { name: step, in: query, schema: { type: integer, minimum: 10, maximum: 1440, default: 10 } }]
       responses: { "200": { $ref: "#/components/responses/Ok" }, "4XX": { $ref: "#/components/responses/Problem" }, "5XX": { $ref: "#/components/responses/Problem" } }
   /ranges/{coin}:
