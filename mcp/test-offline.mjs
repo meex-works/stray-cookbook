@@ -62,11 +62,20 @@ await check("book_check: a HIP-3 market makes 3 calls (no liquidation map) and s
   assert.ok(out.usual_hour.median_usd_within_1pct); assert.ok(out.positions_per_book_dollar.percentile);
   assert.equal(out.liquidations_within_5pct, undefined);
 });
+await check("book_check: a HIP-3 market from the first recorder (no hourly profile) takes the usual hour from a week of its record", async () => {
+  const { out, calls } = await call("stray_book_check", { coin: "xyz:leg" });
+  assert.equal(calls, 4); assert.equal(out.coin, "xyz:LEG");
+  assert.equal(out.usual_hour.period_days, 7); assert.ok(out.usual_hour.samples >= 3); assert.equal(out.usual_hour.median_usd_within_1pct, 2_000_000);
+  assert.equal(out.usual_hour.vs_norm, 1.75); assert.ok(out.positions_per_book_dollar.percentile); assert.match(out.omitted, /main-exchange/);
+  const p = await call("stray_profile", { coin: "xyz:LEG" }); assert.match(p.err, /doesn't offer \/v1\/profile for xyz:LEG/);
+});
 await check("book_check and unusual: an unknown market costs one call and points to stray_markets", async () => {
   for (const name of ["stray_book_check", "stray_unusual"]) {
     const { err, calls } = await call(name, { coin: "PEPE" });
     assert.equal(calls, 1, name); assert.match(err, /404: Unknown market\. See \/v1\/markets\. stray_markets lists/, name); assert.match(err, /\(1 API call used\)/, name);
   }
+  const gone = await call("stray_unusual", { coin: "GONE" });          // delisted: 410 on ranges, so one call, not four
+  assert.equal(gone.calls, 1); assert.match(gone.err, /410: GONE was delisted/);
 });
 await check("cache: a repeat profile read within 60 s costs no call", async () => {
   await call("stray_profile", { coin: "ETH" });
@@ -93,7 +102,9 @@ await check("brief: without the snapshot it ranks the whole market's Draw list a
 });
 await check("snapshot: sort, order, limit, dex and coins reach the API; one call", async () => {
   const a = await call("stray_snapshot", { sort: "draw", limit: 3 });
-  assert.equal(a.calls, 1); assert.deepEqual(a.out.markets.map((m) => m.coin), ["xyz:OLD", "kPEPE", "HYPE"]); assert.equal(a.out.count, 13);
+  assert.equal(a.calls, 1); assert.deepEqual(a.out.markets.map((m) => m.coin), ["xyz:OLD", "kPEPE", "HYPE"]); assert.equal(a.out.count, 13, "perps only: the spot row stays out");
+  assert.ok(!(await call("stray_snapshot", { sort: "vol24", limit: 3 })).out.markets.some((m) => m.kind !== "perp"), "the busiest spot row isn't a perp");
+  assert.match((await call("stray_snapshot", { dex: "XYZ" })).out.dex_note, /Dex names are exact/);
   const b = (await call("stray_snapshot", { dex: "xyz", sort: "name", order: "asc" })).out;
   assert.deepEqual(b.markets.map((m) => m.coin), ["xyz:HTML", "xyz:OLD", "xyz:TEST"]);
   const c = (await call("stray_snapshot", { coins: ["kpepe", "2Z"], sort: "depth_1pct" })).out;
@@ -103,7 +114,7 @@ await check("snapshot: sort, order, limit, dex and coins reach the API; one call
 await check("markets: names and a count by default; full entries with match", async () => {
   const { out } = await call("stray_markets", {});
   assert.ok(out.markets.includes("kPEPE") && out.hip3.includes("xyz:TEST")); assert.equal(out.list, undefined); assert.equal(out.recording_since, undefined);
-  assert.equal(out.count, 13); assert.ok(out.list_note);
+  assert.equal(out.count, 14); assert.ok(out.hip3.includes("xyz:LEG")); assert.ok(out.list_note);
   const m = (await call("stray_markets", { match: "pepe" })).out;
   assert.equal(m.matched, 1); assert.equal(m.list[0].name, "kPEPE"); assert.ok(m.list[0].recording_since.data); assert.equal(m.markets, undefined);
 });
@@ -130,6 +141,10 @@ await check("funding: who pays, cost per $10k a day, hours on this sign", async 
   const b = (await call("stray_funding", { coin: "BTC", venue: "binance", hours: 48 })).out;
   assert.ok(Number.isFinite(b.summary.hours_same_sign) && b.summary.hours_same_sign > 0 && b.summary.hours_same_sign % 8 === 0, `hours_same_sign ${b.summary.hours_same_sign}`);
   assert.ok(b.summary.settled_sum_window > 0); assert.equal(b.summary.window_last.hourly, 1e-5); assert.ok(b.summary.hours_same_sign_note);
+});
+await check("funding: a venue that doesn't list the market says so instead of summing nothing", async () => {
+  const { out } = await call("stray_funding", { coin: "2z", venue: "bybit" });
+  assert.equal(out.summary, null); assert.match(out.venue_note, /Bybit may not list this market/); assert.equal(out.rows.length, 0);
 });
 await check("funding_venues: 8-hour rates put on the hourly scale", async () => {
   const { out } = await call("stray_funding_venues", { coin: "BTC" });
@@ -263,9 +278,10 @@ await check("settlements: pages by id with a venue filter; next ends the archive
   assert.ok(b.settlements[0].outcome > a.next); assert.equal(b.next, null); assert.match(b.next_note, /end of the archive/);
   assert.equal((await client.callTool({ name: "stray_settlements", arguments: { limit: 501 } })).isError, true);
   assert.equal(typeof a.settlements[0].settleFraction, "number"); assert.match(a.note, /don't settle in id order/);
-  const odd = (await call("stray_settlements", { venue: "a.b-c_d" })).out;              // the API's venue pattern, not a narrower one
-  assert.equal(odd.settlements.length, 0); assert.equal(odd.next, null);
-  assert.equal((await client.callTool({ name: "stray_settlements", arguments: { venue: "a/b" } })).isError, true);
+  const odd = (await call("stray_settlements", { venue: "a-b_c" })).out;                // the record's venue pattern: letters, digits, _ and -
+  assert.equal(odd.settlements.length, 0); assert.equal(odd.next, null); assert.match(odd.next_note, /exact here, case included/);
+  assert.match((await call("stray_settlements", { venue: "fox", after: 1099 })).out.next_note, /end of the archive/, "an empty later page isn't a bad venue");
+  for (const venue of ["a/b", "a.b", "x".repeat(33)]) assert.equal((await client.callTool({ name: "stray_settlements", arguments: { venue } })).isError, true, venue);
 });
 await check("outcome_venues: the API's rows and definitions pass through, with each venue's totals", async () => {
   const { out, calls } = await call("stray_outcome_venues", { days: 3 });
@@ -274,6 +290,11 @@ await check("outcome_venues: the API's rows and definitions pass through, with e
   assert.deepEqual(out.by_venue.map((v) => v.venue), ["skew", "fox", "out"], "largest face volume first");
   assert.deepEqual(out.by_venue[0], { venue: "skew", days: 3, prints: 906, face: 90006, cash: 36010.5, yes_side: 45002.25 });
   assert.ok(out.totals_note); assert.match(out.as_of, /T23:59:59/);
+  state.venuesNested = true;                 // the record's body nested by day reads the same
+  try {
+    const n = (await call("stray_outcome_venues", { days: 3 })).out;
+    assert.equal(n.days, 3); assert.equal(n.rows.length, 9); assert.deepEqual(n.by_venue, out.by_venue); assert.equal(n.as_of, out.as_of);
+  } finally { state.venuesNested = false; }
 });
 
 // ── prompts and wording ──

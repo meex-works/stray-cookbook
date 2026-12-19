@@ -15,20 +15,29 @@ export const PROFILE = (h) => 4_000_000 + h * 100_000;
 // The registry: Hyperliquid's exact names. A request may use any case; the answer uses the exact name.
 const MAIN = [...CORE, "kPEPE", "2Z"], HIP3 = ["xyz:TEST", "xyz:OLD", "xyz:HTML"];
 const REG = [...MAIN, ...HIP3];
+// A HIP-3 market from the first recorder, not yet in the new one (markets.js legacy_hip3): only history, depth, crowding
+// and ranges answer; it isn't in the snapshot.
+const LEGACY = ["xyz:LEG"], DELISTED = ["GONE"], ALL = [...REG, ...LEGACY, ...DELISTED];   // GONE: delisted, so the live routes answer 410
+const LEGACY_ROUTES = new Set(["history", "depth", "crowding", "ranges"]);
+const LEGACY_FEED = { funding: "funding history", conditional: "funding history", flow: "trade flow", venues: "cross-venue data", positioning: "cross-venue data",
+  whales: "largest-account totals", liqmap: "largest-account totals", draw: "Draw" };
 const UNKNOWN = "Unknown market. See /v1/markets.";
-const resolve = (raw) => { const s = String(raw ?? ""); return REG.find((n) => n === s) ?? REG.find((n) => n.toLowerCase() === s.toLowerCase()) ?? null; };
+const resolve = (raw) => { const s = String(raw ?? ""); return ALL.find((n) => n === s) ?? ALL.find((n) => n.toLowerCase() === s.toLowerCase()) ?? null; };
 
 const hourly = (from, to, stepMin = 60) => { const out = []; for (let t = Math.ceil(from / (stepMin * 60e3)) * stepMin * 60e3; t <= Math.min(to, NOW); t += stepMin * 60e3) out.push(t); return out; };
 const book = { "0.5%": { bids: 1_000_000, asks: 800_000 }, "1%": { bids: 2_000_000, asks: 1_500_000 }, "2%": { bids: 3_000_000, asks: 2_500_000 } };
 
 // /v1/snapshot: the newest minute of every market. SUI and 2Z have no published Draw; xyz:OLD's reading is 2 hours old.
 const DRAWS = { BTC: 40, ETH: 20, HYPE: 50, SOL: 10, XRP: 5, DOGE: 5, BNB: 5, kPEPE: 70, "xyz:TEST": 30, "xyz:OLD": 90 };
-const snapRows = () => REG.map((coin, i) => ({
+const snapRows = () => [...REG.map((coin, i) => ({
   coin, kind: "perp", dex: coin.includes(":") ? coin.split(":")[0] : "", tier: i < 8 ? "A" : "B", t: NOW - 20e3,
   mark: 100 + i, mid: 100 + i, oracle: 100 + i, funding: (i % 3 - 1) * 1e-5, oi: 1000 * (i + 1), oi_usd: 1e6 * (REG.length - i), vol24: 1e7 * (i + 1),
   premium: 1e-4, impact: [99.9, 100.1], usd_within: i === 9 ? { "0.5%": null, "1%": null, "2%": null } : book, spread_bps: 0.5 + i, book_age_ms: 900,
   draw: DRAWS[coin] == null ? null : { draw: DRAWS[coin], band: DRAWS[coin] >= 60 ? "Drawing" : "Resting", t: coin === "xyz:OLD" ? NOW - 2 * HOUR : NOW - 5 * 60e3, published: true },
-}));
+})),
+  // the record's snapshot also carries HYPE/USDC spot (kind "spot", main dex), the busiest row by volume
+  { coin: "@107", kind: "spot", dex: "", tier: null, t: NOW - 20e3, mark: 30, mid: 30, oracle: null, funding: null, oi: null, oi_usd: null, vol24: 9e9,
+    premium: null, impact: null, usd_within: book, spread_bps: 1, book_age_ms: 900, draw: null }];
 const SORTS = { oi_usd: (m) => m.oi_usd, vol24: (m) => m.vol24, funding: (m) => m.funding, premium: (m) => m.premium, spread_bps: (m) => m.spread_bps,
   depth_1pct: (m) => (m.usd_within?.["1%"] ? m.usd_within["1%"].bids + m.usd_within["1%"].asks : null), draw: (m) => m.draw?.draw ?? null, name: (m) => m.coin };
 
@@ -80,7 +89,7 @@ const outcomeSpec = (id) => {
 const UNKNOWN_OUTCOME = "Unknown outcome. See /v1/outcomes for active outcomes and /v1/settlements for settled ones.";
 const iso = (t) => new Date(t).toISOString();
 
-export const state = { snapshotDown: false, drawMarkets: 0 };   // switches a test can flip
+export const state = { snapshotDown: false, drawMarkets: 0, venuesNested: false };   // switches a test can flip
 
 function api(path, q) {
   const from = +q.get("from") || NOW - 24 * HOUR, to = +q.get("to") || NOW, since = Date.parse(SINCE);
@@ -90,14 +99,17 @@ function api(path, q) {
   if (path === "/v1/markets") {
     const list = REG.map((name) => ({ name, kind: "perp", dex: name.includes(":") ? name.split(":")[0] : "", status: "active", tier: CORE.includes(name) ? "A" : "B", oi_usd: 1e6,
       recording_since: CORE.includes(name) ? { data: SINCE, funding_history: "2023-05-12T00:00:00Z", draw: "2026-11-11T00:00:00Z", whales: "2026-11-11T00:00:00Z" } : { data: "2026-12-04T23:55:00Z", funding_history: "2026-03-01T00:00:00Z" },
-      draw: { published: DRAWS[name] != null }, delisted_at: null, paused_at: null, cex: {} }));
-    return { markets: MAIN, hip3: HIP3, recording_since: SINCE, hip3_recording_since: "2026-11-11T18:31:00Z", venues: ["hyperliquid", "binance", "bybit", "okx"],
+      draw: { published: DRAWS[name] != null }, delisted_at: null, paused_at: null, cex: {} }))
+      .concat(LEGACY.map((name) => ({ name, kind: "perp", dex: name.split(":")[0], status: "active", tier: null, oi_usd: null, recording_since: {}, draw: null,
+        delisted_at: null, paused_at: null, cex: {}, note: "Recorded by Stray's first recorder: its minute record, depth and crowding." })));
+    return { markets: MAIN, hip3: [...HIP3, ...LEGACY], recording_since: SINCE, hip3_recording_since: "2026-11-11T18:31:00Z", venues: ["hyperliquid", "binance", "bybit", "okx"],
       count: list.length, list, as_of: iso(NOW - 30e3), note: "Every market's own record start is in list[].recording_since, per feed." };
   }
   if (path === "/v1/snapshot") {
     if (state.snapshotDown) return { __status: 503, error: "The snapshot isn't recording yet. Try /v1/depth/{coin}." };
     if (q.get("sort") && !SORTS[q.get("sort")]) return { __status: 400, error: "sort is oi_usd, vol24, funding, premium, spread_bps, depth_1pct, draw or name." };
     let rows = snapRows();
+    if (q.get("kind")) rows = rows.filter((m) => m.kind === q.get("kind"));
     const dex = q.get("dex");
     if (dex) rows = rows.filter((m) => (dex === "main" ? !m.dex : m.dex === dex));
     if (q.get("coins")) { const want = new Set(q.get("coins").split(",").map((s) => s.trim().toLowerCase())); rows = rows.filter((m) => want.has(m.coin.toLowerCase())); }
@@ -146,7 +158,7 @@ function api(path, q) {
     const after = q.get("after") || "", limit = q.get("limit") || "500", venue = q.get("venue") || "";
     if (after && !/^\d{1,9}$/.test(after)) return { __status: 400, error: "after is an outcome id (a whole number): the next value from the page before." };
     if (!/^\d{1,3}$/.test(limit) || +limit < 1 || +limit > 500) return { __status: 400, error: "limit is 1 to 500." };
-    if (venue && !/^[A-Za-z0-9_.-]{1,40}$/.test(venue)) return { __status: 400, error: "venue is a venue name, as in /v1/outcome-venues." };
+    if (venue && !/^[A-Za-z0-9_-]{1,32}$/.test(venue)) return { __status: 400, error: "venue is a venue name, as in /v1/outcome-venues." };
     const rows = ARCHIVE.filter((s) => s.outcome > (after ? +after : -1) && (!venue || s.venue === venue));
     const page = rows.slice(0, +limit).map(({ outcome, venue: v, name, settleFraction, details, archived, source }) => ({ outcome, venue: v, name, settleFraction, details, archived, source }));
     return { settlements: page, next: rows.length > +limit ? page.at(-1).outcome : null, note: NOTE.settlements };
@@ -160,6 +172,10 @@ function api(path, q) {
       VENUES.forEach((venue, v) => rows.push({ day, venue, listed: 60 + v, traded: 40 + v, settled: 35 + v, prints: 300 + i,
         face: 10_000 * (v + 1) + i, cash: 4_000.5 * (v + 1) + i, yes_side: 5_000.25 * (v + 1) }));
     }
+    if (state.venuesNested) {        // the outcome record's own body (serve_outcomes.py venues_body, 12-18), passed through
+      const byDay = [...new Set(rows.map((r) => r.day))].map((day) => ({ day, venues: rows.filter((r) => r.day === day).map(({ day: _d, ...v }) => v), total: {} }));
+      return { days: byDay, record_since: "2026-12-12T00:00:00Z", definitions: DEFINITIONS, note: NOTE.venues };
+    }
     return { days: +days, rows, definitions: DEFINITIONS, note: NOTE.venues };
   }
 
@@ -168,6 +184,8 @@ function api(path, q) {
   if (!m) return null;
   const ep = m[1], coin = resolve(m[2]);
   if (!coin) return { __status: 404, error: UNKNOWN };
+  if (DELISTED.includes(coin) && ["depth", "stream", "ranges"].includes(ep)) return { __status: 410, error: `${coin} was delisted on 2026-12-01. Its history stays in /v1/history.` };
+  if (LEGACY.includes(coin) && !LEGACY_ROUTES.has(ep)) return { __status: 404, error: LEGACY_FEED[ep] ? `Stray doesn't record ${LEGACY_FEED[ep]} for ${coin} yet. See /v1/markets.` : `Stray doesn't offer /v1/${ep} for ${coin} yet. See /v1/markets.` };
   const hip3 = coin.includes(":");
   switch (ep) {
     case "depth": return { coin, as_of: iso(NOW), mid: 100, usd_within: book, source: coin === "xyz:OLD" ? "record" : "live" };
@@ -187,7 +205,9 @@ function api(path, q) {
         latest: 0.08, latest_percentile: 93, p10: -0.06, p25: -0.03, p50: 0, p75: 0.03, p90: 0.07 };
     case "implied": if (coin !== "BTC" && coin !== "ETH") return { __status: 404, error: "Implied volatility covers BTC and ETH (Deribit's index)." };
       return { coin, summary: { implied_annual_pct: 50, implied_percentile: 40, implied_since: "2021-04-01", realized_annual_pct: { "30d": 40 }, ratio_implied_to_realized_30d: 1.25 }, fields: ["t", "iv"], rows: [] };
-    case "funding": return q.get("venue") === "binance"
+    case "funding": if (["binance", "bybit"].includes(q.get("venue")) && (hip3 || coin === "2Z"))   // a venue that doesn't list it: no rows, no summary
+        return { coin, venue: q.get("venue"), interval_hours: 8, fields: ["t", "rate_per_8h", "premium"], rows: [], summary: null };
+      return q.get("venue") === "binance"
       ? { coin, venue: "binance", interval_hours: 8, fields: ["t", "rate_per_8h", "premium"], rows: hourly(from, to, 480).map((t) => [t, 8e-5, null]),
           summary: { latest_hourly: 1e-5, latest_annualized: 0.0876, latest_percentile: 55, samples: 10, since: "2023-05-12T00:00:00.000Z" } }
       : (() => { const t = ts(); return { coin, fields: ["t", "rate", "premium"], rows: t.map((x, i) => [x, i >= t.length - 5 ? 1e-5 : -1e-5, 0]),
@@ -206,7 +226,8 @@ function api(path, q) {
       return { coin, t: NOW, draw: DRAWS[coin], band: "Hand on hilt", components: { vol: 50 }, inputs: { realized_vol_7d_pct: 20 }, history: ts().map((t) => [t, DRAWS[coin]]), history_step_min: 60 };
     case "positioning": return { coin, venue: "binance", step_min: 5, rows: ts().map((t) => ({ t, oi: {} })) };
     case "liquidity": return { coin, fields: ["t", "spread_bps"], rows: ts().map((t) => [t, 0.2]) };
-    case "conditional": return { coin, horizon_days: +q.get("horizon"), decile: 2,
+    case "conditional": if (coin === "2Z") return { __status: 404, error: "Not enough history yet." };   // under 60 days of funding history
+      return { coin, horizon_days: +q.get("horizon"), decile: 2,
       when_funding_was_like_this: { p10: -0.05, p50: 0.01, p90: 0.06, samples: 70 }, all_days: { p10: -0.06, p50: 0, p90: 0.07, samples: 700 } };
   }
   return null;

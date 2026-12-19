@@ -81,7 +81,7 @@ components:
         name: { type: string, description: "The exact Hyperliquid name." }
         kind: { type: string, enum: [perp, spot] }
         dex: { type: string, description: "The HIP-3 exchange (\"\" for the main exchange)." }
-        status: { type: string, enum: [active, paused, delisted] }
+        status: { type: string, enum: [listed, active, paused, delisted], description: "listed = known to Stray, not recorded." }
         tier: { type: [string, "null"] }
         oi_usd: { type: [number, "null"] }
         recording_since: { type: object, additionalProperties: { type: string, format: date-time }, description: "When each feed's record starts (data, funding_history, flow, xv, whales, draw)." }
@@ -144,7 +144,7 @@ components:
       description: An outcome market (HIP-4). mid is the market's price for the first side, 0 to 1 in the quote token.
       properties:
         outcome: { type: integer, description: "The outcome's id." }
-        name: { type: string }
+        name: { type: [string, "null"] }
         venue: { type: [string, "null"], description: "The deployer that lists it." }
         sides: { type: array, items: { type: string }, description: "The side names; mid is sides[0]'s price." }
         quote: { type: [string, "null"], description: "The quote token, a dollar stablecoin such as USDC." }
@@ -158,7 +158,7 @@ components:
       properties:
         outcome: { type: integer }
         venue: { type: [string, "null"] }
-        name: { type: string }
+        name: { type: [string, "null"] }
         settleFraction: { type: [number, "null"], description: "What each contract of the first side paid, 0 to 1 in the quote token; the second side paid 1 minus that." }
         details: { type: string, description: "Hyperliquid's text for the result, often empty." }
         archived: { type: [integer, "null"], description: "When Stray's archive saved it, Unix ms (for the backfill, when the backfill read it)." }
@@ -258,7 +258,7 @@ paths:
         - { name: dex, in: query, description: '"main" for the main exchange, or a HIP-3 exchange (the part of its names before the colon).', schema: { type: string } }
         - { name: coins, in: query, description: "Comma-separated market names (any case).", schema: { type: string } }
         - { name: tier, in: query, schema: { type: string } }
-        - { name: kind, in: query, schema: { type: string } }
+        - { name: kind, in: query, description: "perp or spot: the snapshot carries HYPE/USDC spot (@107) beside the perps.", schema: { type: string, enum: [perp, spot] } }
       responses: { "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Snapshot" } } } }, "4XX": { $ref: "#/components/responses/Problem" }, "5XX": { $ref: "#/components/responses/Problem" } }
   /draw:
     get:
@@ -440,7 +440,7 @@ paths:
       parameters:
         - { name: after, in: query, description: "Only outcomes with ids after this one.", schema: { type: integer, minimum: 0, maximum: 999999999 } }
         - { name: limit, in: query, description: "Settlements per page. Default 500.", schema: { type: integer, minimum: 1, maximum: 500, default: 500 } }
-        - { name: venue, in: query, description: "Only this venue's outcomes.", schema: { type: string, pattern: "^[A-Za-z0-9_.-]{1,40}$" } }
+        - { name: venue, in: query, description: "Only this venue's outcomes, written exactly (case included).", schema: { type: string, pattern: "^[A-Za-z0-9_-]{1,32}$" } }
       responses:
         "200":
           description: OK

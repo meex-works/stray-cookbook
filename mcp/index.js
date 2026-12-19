@@ -43,7 +43,7 @@ function client() {
       const wait = res.headers.get("retry-after");
       // the API names markets as Hyperliquid does and says "See /v1/markets" for one it doesn't know or doesn't record a feed for
       const hint = /\/v1\/markets/.test(body?.error ?? "") ? " stray_markets lists every market and what Stray records for each." : "";
-      throw new Error(`Stray API ${res.status}: ${body?.error || res.statusText}${hint}${wait ? ` Retry after ${wait} s.` : ""}`);
+      throw Object.assign(new Error(`Stray API ${res.status}: ${body?.error || res.statusText}${hint}${wait ? ` Retry after ${wait} s.` : ""}`), { status: res.status });
     }
     if (CACHED.test(path)) {
       for (const [k, v] of CACHE) if (Date.now() - v.at >= 60e3) CACHE.delete(k);   // keep only what can still be served
@@ -177,8 +177,8 @@ tool("stray_markets", "Markets", "The markets Stray records, by their Hyperliqui
 
 const DRAW_SHOWN = 30;
 tool("stray_draw", "The Draw", "The Draw: how tense a market is against its own history, 0 (calm) to 100 (stressed), with its band " +
-  "(Sheathed, Resting, Hand on hilt, Drawing, Drawn). Without a coin: the whole market, its weights, and each market's reading (the " +
-  `${DRAW_SHOWN} most tense when there are more; stray_brief ranks them all). ` +
+  "(Sheathed, Resting, Hand on hilt, Drawing, Drawn). Without a coin: the whole market, its weights, and the per-market readings it carries (the " +
+  `${DRAW_SHOWN} most tense when there are more; stray_brief ranks every market with a published Draw). ` +
   "With a coin: the seven components (vol, thin, crowding, funding, liquidation, positioning, flow) and the inputs behind them. " +
   "A market's Draw is published after 7 days of record. " +
   "Start here for 'what is stretched on this market'. Components are measured conditions, each ranked against its own history, " +
@@ -226,6 +226,12 @@ tool("stray_funding", "Funding", "Funding on Hyperliquid (hourly, since listing)
     const s = series(await api.get(`/funding/${coin}`, { venue, ...sp }), { keep: 48 });
     const per = s.interval_hours ?? 1;                       // rows are per settlement period; the summary is hourly
     const rated = s.all.filter((o) => Number.isFinite(o.rate ?? o.rate_per_8h));
+    if (!s.summary && !rated.length) {                       // a venue that doesn't list the market answers with no rows and no summary
+      const name = venue[0].toUpperCase() + venue.slice(1);
+      return { ...checkEmpty(s, sp), venue, window: windowOf(sp), summary: null,
+        venue_note: `No funding rows from ${name} for ${s.coin ?? coin} in this window: ${name} may not list this market (or lists it under another name)` +
+          (venue === "hyperliquid" ? "." : ", or the window is shorter than its 8-hour settlement.") };
+    }
     const rates = rated.map((o) => o.rate ?? o.rate_per_8h);
     let same = 0;
     for (let i = rates.length - 1; i >= 0 && Math.sign(rates[i]) === Math.sign(rates[rates.length - 1]); i--) same++;
@@ -382,8 +388,10 @@ tool("stray_snapshot", "Every market, newest minute", "The newest recorded minut
     coins: z.array(anyCoin).min(1).max(50).optional().describe("Only these markets, by their Hyperliquid names.") },
   "Stray's minute record of Hyperliquid",
   async ({ sort, order, limit, dex, coins }, api) => {
-    const b = await api.get("/snapshot", { sort, order, limit, dex, coins: coins?.join(",") });
-    return b.stale ? { ...b, stale_note: `This minute is ${b.age_s} s old: Stray's record is behind.` } : b;
+    const b = await api.get("/snapshot", { sort, order, limit, dex, coins: coins?.join(","), kind: "perp" });   // the record's snapshot carries a spot row too
+    const out = b.stale ? { ...b, stale_note: `This minute is ${b.age_s} s old: Stray's record is behind.` } : b;
+    if (dex && dex !== "main" && !b.count) out.dex_note = `No markets on a dex written "${dex}". Dex names are exact (e.g. xyz); stray_markets with match "${dex.toLowerCase()}:" lists them.`;
+    return out;
   });
 
 // ── composed tools: the comparison already made ─────────────────────────────────────────────────────────────────
@@ -402,7 +410,8 @@ tool("stray_book_check", "Book check: the exit, the size, the hour",
   "±0.5/1/2% of mid; the usual depth for this UTC hour (median over 14 days) and the ratio now/usual; with `usd`, the tightest band whose resting " +
   "orders cover that size on each side (selling meets bids, buying meets asks); dollars of open positions per dollar of book and its 7-day " +
   "percentile; and liquidation levels within 5% of the mark from the largest accounts. Resting orders can be pulled, so this is not a fill price. " +
-  "Makes 4 API calls; 3 for a HIP-3 market (liquidation levels are recorded for main-exchange markets only). An unknown market name costs 1.",
+  "Makes 4 API calls; 3 for a HIP-3 market (liquidation levels are recorded for main-exchange markets only), 4 when its usual hour has to " +
+  "come from a week of the minute record. An unknown market name costs 1.",
   { coin: anyCoin, usd: z.number().positive().max(1e10).optional().describe("A position size in US dollars to check against the book."),
     side: z.enum(["both", "sell", "buy"]).default("both").describe("Which side of the size to check: sell (into bids), buy (into asks) or both.") },
   "Hyperliquid live book; Stray's record",
@@ -421,8 +430,16 @@ tool("stray_book_check", "Book check: the exit, the size, the hour",
     if (profR.v) {
       const row = (profR.v.hours_utc ?? []).find((r) => r.hour === hour);
       usual = { hour_utc: hour, median_usd_within_1pct: row?.depth_1pct_usd ?? null, period_days: 14, source: "Stray's record, median by UTC hour" };
-      usual.vs_norm = Number.isFinite(now1) && usual.median_usd_within_1pct ? round(now1 / usual.median_usd_within_1pct, 3) : null;
+    } else if (profR.e.status === 404 && isHip3(coin)) {
+      // a HIP-3 market from the first recorder has its minute record but no hourly profile yet: take the usual hour from
+      // a week of that record, one reading an hour (one more call)
+      const histR = await opt(api.get(`/history/${coin}`, { ...span(168), step: 60 }));
+      if (histR.v) {
+        const rows = series(histR.v).all.filter((o) => new Date(o.t).getUTCHours() === hour && Number.isFinite(o.bid_1) && Number.isFinite(o.ask_1)).map((o) => o.bid_1 + o.ask_1);
+        usual = { hour_utc: hour, median_usd_within_1pct: median(rows), samples: rows.length, period_days: 7, source: "Stray's record, one reading per hour" };
+      } else usual = { hour_utc: hour, error: scrub(histR.e.message) };
     } else usual = { hour_utc: hour, error: scrub(profR.e.message) };
+    if (!usual.error) usual.vs_norm = Number.isFinite(now1) && usual.median_usd_within_1pct ? round(now1 / usual.median_usd_within_1pct, 3) : null;
     const out = {
       coin, mid: depth.mid,
       book: { as_of: depth.as_of, source: depth.source === "live" ? "Hyperliquid live book" : "Stray's record, last minute", usd_within: w },
@@ -460,7 +477,7 @@ tool("stray_book_check", "Book check: the exit, the size, the hour",
 tool("stray_unusual", "Is this move unusual?",
   "Where the latest move sits among every past window of the same length, for up to three window lengths at once (default 1, 7 and 30 days): " +
   "the move, its percentile, p10 to p90, and whether it is inside the middle 80%. For BTC and ETH, adds implied against realized volatility " +
-  "and implied's percentile since 2021. Makes one API call per window, plus one for BTC or ETH (an unknown market name costs 1).",
+  "and implied's percentile since 2021. Makes one API call per window, plus one for BTC or ETH (a market the API refuses, unknown or delisted, costs 1).",
   { coin: anyCoin, windows: z.array(z.union([1, 3, 7, 14, 30, 60, 90].map((n) => z.literal(n)))).min(1).max(3).default([1, 7, 30])
       .describe("Window lengths in days (1, 3, 7, 14, 30, 60 or 90), up to three. Default [1, 7, 30].") },
   "Hyperliquid closes",
@@ -468,7 +485,8 @@ tool("stray_unusual", "Is this move unusual?",
     const ws = [...new Set(windows)];
     const settle = (p) => p.then((v) => ({ v }), (e) => ({ e }));             // one failed read doesn't sink the others
     const first = await settle(api.get(`/ranges/${raw}`, { window: ws[0] }));   // first, so a name the API doesn't know costs one call
-    if (first.e && /^Stray API 404\b/.test(first.e.message)) throw first.e;
+    // a refusal the other windows would get too (unknown or delisted market, key, plan) fails now; a 429 or 5xx is per call
+    if (first.e && first.e.status >= 400 && first.e.status < 500 && first.e.status !== 429) throw first.e;
     const coin = first.v?.coin ?? raw, vol = /^(BTC|ETH)$/i.test(coin) ? coin.toUpperCase() : null;
     const [rest, impliedR] = await Promise.all([
       Promise.all(ws.slice(1).map((window) => settle(api.get(`/ranges/${coin}`, { window })))),
@@ -559,7 +577,7 @@ tool("stray_brief", "The market in one read",
   "Stray's Draw, computed every 10 minutes from the record",
   async ({ top, show }, api) => {
     const settle = (p) => p.then((v) => ({ v }), (e) => ({ e }));
-    const [m, snapR] = await Promise.all([api.get("/draw", { ...span(24), step: 60 }), settle(api.get("/snapshot", { sort: "draw" }))]);
+    const [m, snapR] = await Promise.all([api.get("/draw", { ...span(24), step: 60 }), settle(api.get("/snapshot", { sort: "draw", kind: "perp" }))]);
     let readings, without = null, ranking_note;
     const stale = [];
     if (Array.isArray(snapR.v?.markets)) {                         // every market's newest published reading, from one call
@@ -599,7 +617,7 @@ const PRICE_NOTE = "mid is the market's price for the first side (sides[0]), 0 t
 const SETTLE_NOTE = "settleFraction is what each contract of the first side (sides[0]) paid at settlement, 0 to 1 in the quote token; " +
   "each contract of the second side paid 1 minus that.";
 const outcomeId = z.number().int().min(0).max(999_999_999).describe("The outcome's id, a whole number (from stray_outcomes or stray_settlements).");
-const venueArg = z.string().regex(/^[A-Za-z0-9_.-]{1,40}$/, "a venue's name").describe("A venue's name (the outcome's deployer), as stray_outcomes shows it.");
+const venueArg = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/, "a venue's name").describe("A venue's name (the outcome's deployer), as stray_outcomes shows it.");
 // expiry as the API gives it: Unix ms, an ISO time, or a template's YYYYMMDD-HHMM (UTC)
 const toMs = (x) => (typeof x === "number" ? x : typeof x !== "string" ? NaN
   : /^\d{8}-\d{4}$/.test(x) ? Date.UTC(+x.slice(0, 4), +x.slice(4, 6) - 1, +x.slice(6, 8), +x.slice(9, 11), +x.slice(11, 13)) : Date.parse(x));
@@ -676,8 +694,10 @@ tool("stray_settlements", "Outcome settlements",
   async ({ venue, after, limit }, api) => {
     const b = await api.get("/settlements", { venue, after, limit });
     const rows = (b.settlements ?? []).map((x) => ({ ...x, ...(Number.isFinite(x.archived) ? { archived_time: iso(x.archived) } : {}) }));
+    const none = venue && after == null && !rows.length;
     return { as_of: iso(b.t) ?? new Date().toISOString(), ...b, settlements: rows,
-      next_note: b.next == null ? "The end of the archive for this filter." : "More: call again with after set to next.", settle_note: SETTLE_NOTE };
+      next_note: none ? `No settlements for a venue written "${venue}". Venue names are exact here, case included; stray_outcomes shows them.`
+        : b.next == null ? "The end of the archive for this filter." : "More: call again with after set to next.", settle_note: SETTLE_NOTE };
   });
 
 tool("stray_outcome_venues", "Outcome venues by day",
@@ -689,7 +709,9 @@ tool("stray_outcome_venues", "Outcome venues by day",
   "Stray's record of Hyperliquid's outcome trades and settlements",
   async ({ days }, api) => {
     const b = await api.get("/outcome-venues", { days });
-    const rows = Array.isArray(b.rows) ? b.rows : [];
+    // the documented shape is flat rows; a body nested by day ({days: [{day, venues, total}]}) is read the same way
+    const { rows: flat, days: d, ...rest } = b;
+    const rows = Array.isArray(flat) ? flat : Array.isArray(d) ? d.flatMap((x) => (x.venues ?? []).map((v) => ({ day: x.day, ...v }))) : [];
     const by = {};
     for (const r of rows) {
       const k = r.venue ?? "(no venue)", v = (by[k] ??= { days: 0, prints: 0, face: 0, cash: 0, yes_side: 0 });
@@ -699,7 +721,8 @@ tool("stray_outcome_venues", "Outcome venues by day",
     const totals = Object.entries(by).map(([venue, v]) => ({ venue, ...v, face: round(v.face, 2), cash: round(v.cash, 2), yes_side: round(v.yes_side, 2) }))
       .sort((a, c) => c.face - a.face);
     const last = rows.map((r) => Date.parse(r.day)).filter(Number.isFinite).reduce((a, x) => Math.max(a, x), -Infinity);
-    return { as_of: iso(b.t) ?? (Number.isFinite(last) ? iso(last + 24 * HOUR - 1e3) : new Date().toISOString()), ...b, by_venue: totals,
+    return { as_of: iso(b.t) ?? (Number.isFinite(last) ? iso(last + 24 * HOUR - 1e3) : new Date().toISOString()), ...rest,
+      days: Array.isArray(d) ? d.length : d ?? days, rows, by_venue: totals,
       totals_note: "Each venue's sums over the window's closed UTC days, largest face volume first; listed, traded and settled are per day, so they aren't summed." };
   });
 

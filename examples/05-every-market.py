@@ -24,7 +24,7 @@ def option(name, default):
 
 
 sort = option("--sort", "draw")
-params = {"sort": sort, "limit": TOP, "order": "asc" if "--asc" in args else "desc"}
+params = {"sort": sort, "limit": TOP, "order": "asc" if "--asc" in args else "desc", "kind": "perp"}   # the snapshot carries a spot row too
 if option("--dex", None):
     params["dex"] = option("--dex", None)
 
