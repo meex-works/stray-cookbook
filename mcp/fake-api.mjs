@@ -124,9 +124,9 @@ function api(path, q) {
     if (coins.includes(null)) return { __status: 404, error: UNKNOWN };
     return { window_days: +q.get("window"), coins, matrix: [] };
   }
-  if (path === "/v1/draw") {
+  if (path === "/v1/draw" || /^\/v1\/draw\/(MARKET|CORE8|HIP3)$/i.test(path)) {   // the three aggregates (F3, 22 Dec 2026)
     const extra = Array.from({ length: state.drawMarkets }, (_, i) => [`M${i}`, { draw: i, band: "Resting" }]);
-    return { coin: "MARKET", t: NOW, draw: 30, band: "Resting", weights: { BTC: 0.5 },
+    return { coin: path === "/v1/draw" ? "MARKET" : path.split("/").pop().toUpperCase(), t: NOW, draw: 30, band: "Resting", weights: { BTC: 0.5 },
       markets: Object.fromEntries([...CORE.map((c, i) => [c, c === "SUI" ? null : { draw: [40, 20, 50, 10, 5, 5, 5, 5][i], band: "x" }]), ...extra]),
       history: ts().map((t, i) => [t, i === 0 ? 25 : 30]), history_step_min: 60 };
   }

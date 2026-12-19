@@ -177,21 +177,23 @@ tool("stray_markets", "Markets", "The markets Stray records, by their Hyperliqui
 
 const DRAW_SHOWN = 30;
 tool("stray_draw", "The Draw", "The Draw: how tense a market is against its own history, 0 (calm) to 100 (stressed), with its band " +
-  "(Sheathed, Resting, Hand on hilt, Drawing, Drawn). Without a coin: the whole market, its weights, and the per-market readings it carries (the " +
+  "(Sheathed, Resting, Hand on hilt, Drawing, Drawn). Without a coin: the whole market (MARKET), its weights, and the per-market readings it carries (the " +
   `${DRAW_SHOWN} most tense when there are more; stray_brief ranks every market with a published Draw). ` +
-  "With a coin: the seven components (vol, thin, crowding, funding, liquidation, positioning, flow) and the inputs behind them. " +
+  "From 22 Dec 2026 00:00 UTC MARKET covers every main-exchange perp with a published Draw; coin CORE8 is the first eight's series (MARKET's " +
+  "meaning before then) and coin HIP3 the builder-deployed perps'. " +
+  "With a market's coin: the seven components (vol, thin, crowding, funding, liquidation, positioning, flow) and the inputs behind them. " +
   "A market's Draw is published after 7 days of record. " +
   "Start here for 'what is stretched on this market'. Components are measured conditions, each ranked against its own history, " +
   "not a call on what comes next. Updated every 10 minutes. With `end`, the reading nearest before that time (as_of says when; keep hours at 24 " +
   "or less for one within 10 minutes); without a coin, the per-market readings are today's only, so they are left out of a past reading.",
-  { coin: anyCoin.optional().describe("A market by its Hyperliquid name. Leave out for the whole market."), hours: hours(24, 24 * 30), end: endArg },
+  { coin: anyCoin.optional().describe("A market by its Hyperliquid name, or MARKET, CORE8 or HIP3. Leave out for the whole market."), hours: hours(24, 24 * 30), end: endArg },
   "Stray's Draw, computed every 10 minutes from the record",
   async ({ coin, hours: h, end }, api) => {
     const sp = span(h, end);
     const st = end ? (h <= 24 ? 10 : h <= 72 ? 60 : 1440) : (h > 72 ? 1440 : 60);
     const b = await api.get(coin ? `/draw/${coin}` : "/draw", { ...sp, step: st });
     let { history, history_step_min, markets, ...rest } = b;
-    const past = end && Date.now() - sp.to > 30 * 60e3;
+    const past = end && Date.now() - sp.to > 30 * 60e3, whole = !coin || /^(MARKET|CORE8|HIP3)$/i.test(coin);
     if (!past && markets) {
       const read = Object.entries(markets).filter(([, r]) => r && Number.isFinite(r.draw));
       if (read.length > DRAW_SHOWN) {
@@ -199,7 +201,7 @@ tool("stray_draw", "The Draw", "The Draw: how tense a market is against its own 
         rest.markets_note = `The ${DRAW_SHOWN} most tense of ${read.length} markets with a reading. stray_brief ranks them all.`;
       } else rest.markets = markets;
     }
-    if (past && !coin) rest.markets_note = "Per-market readings exist for now only; ask stray_draw with each coin and the same end for the past.";
+    if (past && whole) rest.markets_note = "Per-market readings exist for now only; ask stray_draw with each coin and the same end for the past.";
     if (end && Number.isFinite(rest.t) && sp.to - rest.t > 15 * 60e3) rest.reading_note = `The reading is from ${iso(rest.t)}, the first row of the last ${st}-minute step before end.`;
     return { ...rest, window: windowOf(sp), history: series({ fields: ["t", "draw"], rows: history }).rows.map(({ time, draw }) => ({ time, draw })), history_step_min };
   });

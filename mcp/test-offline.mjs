@@ -215,6 +215,13 @@ await check("the Draw with a past end leaves out today's per-market readings", a
   assert.equal(out.markets, undefined); assert.ok(out.markets_note);
   const now = await call("stray_draw", {}); assert.ok(now.out.markets);
 });
+await check("CORE8 and HIP3 read like the whole market: members ranked now, left out of a past reading", async () => {
+  for (const coin of ["CORE8", "hip3"]) {
+    const { out } = await call("stray_draw", { coin }); assert.equal(out.coin, coin.toUpperCase()); assert.ok(out.markets, coin);
+    const past = await call("stray_draw", { coin, end: new Date(NOW - 48 * HOUR).toISOString() });
+    assert.equal(past.out.markets, undefined, coin); assert.ok(past.out.markets_note, coin);
+  }
+});
 await check("the Draw without a coin lists the 30 most tense when it covers more", async () => {
   state.drawMarkets = 40;
   try {
