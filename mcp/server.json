@@ -1,0 +1,32 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "fi.stray/mcp",
+  "title": "Stray",
+  "description": "Hyperliquid depth, funding, flow, whales, liquidation levels, the Draw and outcome markets",
+  "websiteUrl": "https://stray.fi/docs/ai",
+  "repository": {
+    "url": "https://github.com/meex-works/stray-cookbook",
+    "source": "github",
+    "subfolder": "mcp"
+  },
+  "version": "1.2.1",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "stray-mcp",
+      "version": "1.2.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "STRAY_API_KEY",
+          "description": "A Stray API key, made at https://stray.fi/console.",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}
