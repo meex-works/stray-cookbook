@@ -1,6 +1,7 @@
 {
   "name": "stray-mcp",
-  "version": "1.2.0",
+  "version": "1.2.1",
+  "mcpName": "fi.stray/mcp",
   "description": "Stray API as MCP tools: Hyperliquid depth, funding, flow, whales, liquidation levels, the Draw, and outcome-market prices and settlements",
   "main": "index.js",
   "keywords": [
