@@ -33,6 +33,17 @@ list them, plus market data from Hyperliquid's outcome markets (HIP-4): their pr
 | [`examples/`](examples/) | Six worked examples in Python (standard library only) |
 | [`openapi.yaml`](openapi.yaml) | The API as an OpenAPI 3.1 spec, for codegen and API clients |
 
+What each example answers:
+
+| Example | The question it answers | Calls |
+|---|---|---|
+| [Is the book thin?](examples/01-is-the-book-thin.py) | Is resting depth within 1% of mid below this hour's norm, and how crowded is the market? | 3 per market |
+| [Funding regime](examples/02-funding-regime.py) | Where does funding sit on Hyperliquid, Binance and Bybit, and what followed days like this one? (past, not a forecast) | 6 |
+| [Size against depth](examples/03-size-against-depth.py) | How far from mid would an order of this size reach, on each venue? | 1 |
+| [Draw watch](examples/04-draw-watch.py) | When does the market, or a core market, change band on The Draw? | 1 every 10 min |
+| [Every market](examples/05-every-market.py) | Which five markets are tensest by The Draw right now? | 1 |
+| [Outcome settlements](examples/06-outcome-settlements.py) | What settled on one outcome-market venue on one UTC day? | 1 per 500 settlements |
+
 ## Get a key
 
 Sign in at [stray.fi/console](https://stray.fi/console) with an Ethereum wallet and make a key. Builder is
