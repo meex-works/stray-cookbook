@@ -94,6 +94,12 @@ Most tool calls are one API call; the few that read several parts of the record 
 [tool list](mcp/README.md) says what each returns. To run it from this repo instead:
 `cd mcp && npm install`, then point the client at `node /absolute/path/to/stray-cookbook/mcp/index.js`.
 
+### On Glama
+
+stray-mcp is [listed on Glama](https://glama.ai/mcp/servers/meex-works/stray-cookbook). There you can browse its tools, check its quality score and test it online in the [MCP Inspector](https://glama.ai/mcp/inspector) before installing it (data calls need your key).
+
+[![stray-mcp MCP server](https://glama.ai/mcp/servers/meex-works/stray-cookbook/badges/score.svg)](https://glama.ai/mcp/servers/meex-works/stray-cookbook)
+
 ## Quickstart
 
 ```sh
